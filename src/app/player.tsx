@@ -272,7 +272,31 @@ function PlaybackChips({
   );
 }
 
+/**
+ * 渲染频率探针（临时诊断用）。
+ *
+ * 卡死时 JS 线程 100% CPU 但业务日志停住 —— 如果这是 React 反复重渲染导致的，
+ * 这个探针会打出 `[loop?] player 渲染`，把嫌疑从「播放逻辑」转到具体组件上。
+ */
+let playerRenderCount = 0;
+let playerRenderWindowAt = 0;
+function bumpPlayerRender(): void {
+  const now = Date.now();
+  if (!playerRenderWindowAt) {
+    playerRenderWindowAt = now;
+  }
+  playerRenderCount += 1;
+  if (now - playerRenderWindowAt >= 2000) {
+    if (playerRenderCount > 30) {
+      console.warn(`[loop?] player 在 2 秒内渲染了 ${playerRenderCount} 次`);
+    }
+    playerRenderCount = 0;
+    playerRenderWindowAt = now;
+  }
+}
+
 export default function PlayerScreen() {
+  bumpPlayerRender();
   const palette = usePalette();
   const router = useRouter();
   const insets = useSafeAreaInsets();

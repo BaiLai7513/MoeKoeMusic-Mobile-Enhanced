@@ -77,7 +77,7 @@ type MoeKoePlayerModule = {
   setPlaylist(items: NativeQueueItem[], startIndex: number): Promise<boolean>;
   replaceItem(index: number, url: string, metadata: PlayerMetadataPayload): Promise<boolean>;
   appendItems(items: NativeQueueItem[]): Promise<boolean>;
-  seekToIndex(index: number): Promise<boolean>;
+  seekToIndex(index: number, autoPlay?: boolean): Promise<boolean>;
   setPlaybackMode(repeatMode: number, shuffleEnabled: boolean): Promise<boolean>;
   pause(): Promise<boolean>;
   resume(): Promise<boolean>;
@@ -86,6 +86,16 @@ type MoeKoePlayerModule = {
   setRate(rate: number): Promise<boolean>;
   setVolume(volume: number): Promise<boolean>;
   getState(): Promise<NativePlayerState | null>;
+  /** 同步登录态给原生兜底解析（JS 冻结时原生自己解析直链）。 */
+  setResolverSession(session: Record<string, string>): Promise<boolean>;
+  /** 同步目标音质给原生兜底解析。 */
+  setPreferredQuality(quality: string): Promise<boolean>;
+  /** 原生解析直链；不可用时返回 null。 */
+  resolveUrl(
+    hash: string,
+    albumAudioId: string | null,
+    quality: string
+  ): Promise<{ uri: string; quality: string; extName: string; durationMs: number; fileSize: number } | null>;
 };
 
 /**
@@ -109,7 +119,13 @@ function toNativePlaybackMode(mode: 'sequence' | 'shuffle' | 'single'): NativePl
     case 'single':
       return { repeatMode: NATIVE_REPEAT_MODE.one, shuffleEnabled: false };
     case 'shuffle':
-      return { repeatMode: NATIVE_REPEAT_MODE.all, shuffleEnabled: true };
+      /*
+       * **不用原生 shuffle**：随机顺序改由 JS 的「洗牌袋」决定
+       * （打乱整张列表 → 播过的丢弃 → 袋空重洗），保证一轮内不重复。
+       * 原生只负责顺序推进；JS 每次把下一首算好后 seek 过去，
+       * 因为下一首是确定的，就能提前解析直链 —— 后台切歌不再等解析。
+       */
+      return { repeatMode: NATIVE_REPEAT_MODE.all, shuffleEnabled: false };
     case 'sequence':
     default:
       return { repeatMode: NATIVE_REPEAT_MODE.all, shuffleEnabled: false };
@@ -262,8 +278,8 @@ export const PlayerManager = {
   },
 
   /** 按播放列表下标跳转；调用方需确保该下标已解析出直链。 */
-  seekToIndex(index: number): Promise<void> {
-    return guarded('seekToIndex', () => native!.seekToIndex(index));
+  seekToIndex(index: number, autoPlay = true): Promise<void> {
+    return guarded('seekToIndex', () => native!.seekToIndex(index, autoPlay));
   },
 
   /** 同步循环/随机到 ExoPlayer（模式变化时调用）。 */
@@ -309,6 +325,46 @@ export const PlayerManager = {
   },
 
   /** 冷启对齐 / 进度轮询用；原生不可用或出错时一律返回 null，不抛错。 */
+  /** 同步登录态给原生兜底解析（登录/启动后调用一次即可）。 */
+  async setResolverSession(session: Record<string, string>): Promise<boolean> {
+    if (!native?.setResolverSession) {
+      return false;
+    }
+    try {
+      return await native.setResolverSession(session);
+    } catch {
+      return false;
+    }
+  },
+
+  /** 同步目标音质给原生兜底解析。 */
+  async setPreferredQuality(quality: string): Promise<boolean> {
+    if (!native?.setPreferredQuality) {
+      return false;
+    }
+    try {
+      return await native.setPreferredQuality(quality);
+    } catch {
+      return false;
+    }
+  },
+
+  /** 原生解析直链（后台兜底用）；不可用返回 null。 */
+  async resolveUrl(
+    hash: string,
+    albumAudioId: string | null,
+    quality: string
+  ): Promise<{ uri: string; quality: string; extName: string; durationMs: number; fileSize: number } | null> {
+    if (!native?.resolveUrl) {
+      return null;
+    }
+    try {
+      return await native.resolveUrl(hash, albumAudioId, quality);
+    } catch {
+      return null;
+    }
+  },
+
   async getState(): Promise<NativePlayerState | null> {
     if (!native) {
       return null;

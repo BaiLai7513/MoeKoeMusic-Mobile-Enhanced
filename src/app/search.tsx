@@ -129,6 +129,23 @@ function itemKey(item: ListItem): string {
   return item.id;
 }
 
+/**
+ * 把数据补齐到整行：多列网格最后一行不足时插入 null 占位。
+ *
+ * 卡片本身是 `flex: 1`，一行里缺格子会让剩下的那张被拉满整行 ——
+ * 表现就是「只搜出一条结果时，卡片突然变得特别大」。
+ */
+function padToColumns<T>(items: T[], columns: number): (T | null)[] {
+  if (columns <= 1 || !items.length) {
+    return items;
+  }
+  const remainder = items.length % columns;
+  if (remainder === 0) {
+    return items;
+  }
+  return [...items, ...Array.from({ length: columns - remainder }, () => null)];
+}
+
 export default function SearchScreen() {
   const palette = usePalette();
   const router = useRouter();
@@ -371,7 +388,16 @@ export default function SearchScreen() {
     });
   }
 
-  function renderGridItem(item: ListItem, index: number) {
+  function renderGridItem(item: ListItem | null, index: number) {
+    /*
+     * 末尾补的空占位：卡片用的是 flex:1，如果最后一行只有一张，它会被拉满整行
+     * （搜出唯一结果时卡片特别大）。补一个同样 flex:1 的透明块把行撑满，
+     * 卡片就始终是「多列时的那一档宽度」。
+     */
+    if (!item) {
+      return <View style={{ flex: 1 }} />;
+    }
+
     if (results.tab === 'song') {
       const song = item as PlayerTrack;
       return (
@@ -638,10 +664,10 @@ export default function SearchScreen() {
           ) : (
             <FlatList
               key={results.tab}
-              data={results.items}
+              data={padToColumns(results.items, columns)}
               numColumns={columns}
               columnWrapperStyle={columns > 1 ? { gap: 14 } : undefined}
-              keyExtractor={(item, index) => `${itemKey(item)}-${index}`}
+              keyExtractor={(item, index) => (item ? `${itemKey(item)}-${index}` : `placeholder-${index}`)}
               keyboardShouldPersistTaps="handled"
               onScrollBeginDrag={Keyboard.dismiss}
               showsVerticalScrollIndicator={false}

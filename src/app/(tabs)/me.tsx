@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Spinner, Text, View, XStack, YStack } from 'tamagui';
 
 import { Artwork } from '@/components/ui/artwork';
+import { PlaylistCover } from '@/components/ui/playlist-cover';
 import {
   PlaylistRemoveSheet,
   type PlaylistRemoveMode,
@@ -90,7 +91,7 @@ function PlaylistRow({
       transition="quickest"
       pressStyle={{ opacity: 0.65, backgroundColor: palette.cardAlt }}
       onPress={onPress}>
-      <Artwork uri={item.coverUrl} size={46} radius={12} />
+      <PlaylistCover gid={item.gid} name={item.name} uri={item.coverUrl} size={46} radius={12} />
       <YStack flex={1} gap={2}>
         <Text color={palette.text} fontSize={14.5} fontWeight="600" numberOfLines={1}>
           {item.name}

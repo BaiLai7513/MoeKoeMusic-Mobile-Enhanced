@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
+import { invalidatePlaylistCover, primePlaylistCover } from '@/components/ui/playlist-cover';
 import { isLoggedIn } from '@/features/account/user-api';
 import type { PlayerTrack } from '@/features/player/types';
 import { bootstrapMobileApi } from '@/lib/kugou-api';
@@ -73,6 +74,16 @@ function bumpCount(listid: string, delta: number) {
 let refreshPromise: Promise<void> | null = null;
 let likedPromise: Promise<void> | null = null;
 
+/**
+ * 已经乐观更新、但服务端还没确认的曲目（hash）。
+ *
+ * 加「喜欢」之后会立刻后台刷新映射，而服务端此刻往往还没把这首歌算进「我喜欢」；
+ * 直接用服务端结果覆盖，红心就会弹回未填充 —— 用户看到的现象是「第一次点没生效，
+ * 再点一次才好」。这里把未确认的改动记录下来，在刷新结果里补回去。
+ */
+const pendingLikes = new Set<string>();
+const pendingUnlikes = new Set<string>();
+
 async function refreshLikedMap(): Promise<void> {
   if (!likedPromise) {
     likedPromise = (async () => {
@@ -87,6 +98,24 @@ async function refreshLikedMap(): Promise<void> {
       for (const ref of refs) {
         liked[ref.hash] = ref.fileid;
       }
+
+      const serverHashes = new Set(refs.map((ref) => ref.hash));
+      // 服务端确认了就清掉 pending，没确认就保住乐观状态（否则红心会弹回去）
+      for (const hash of [...pendingLikes]) {
+        if (serverHashes.has(hash)) {
+          pendingLikes.delete(hash);
+        } else {
+          liked[hash] = liked[hash] ?? '';
+        }
+      }
+      for (const hash of [...pendingUnlikes]) {
+        if (serverHashes.has(hash)) {
+          delete liked[hash];
+        } else {
+          pendingUnlikes.delete(hash);
+        }
+      }
+
       setState({ liked, likedReady: true });
     })().finally(() => {
       likedPromise = null;
@@ -220,6 +249,9 @@ export const libraryActions = {
       }
 
       await removeTracksFromPlaylist(like.listid, [fileid]);
+      // 记下「刚取消」，避免紧接着的后台刷新又把它加回来
+      pendingUnlikes.add(track.hash);
+      pendingLikes.delete(track.hash);
       const liked = { ...state.liked };
       delete liked[track.hash];
       setState({ liked });
@@ -228,6 +260,9 @@ export const libraryActions = {
     }
 
     await addTracksToPlaylist(like.listid, [track]);
+    // 服务端索引有延迟：记成待确认，刷新映射时不会被覆盖掉（否则红心会弹回去）
+    pendingLikes.add(track.hash);
+    pendingUnlikes.delete(track.hash);
     setState({ liked: { ...state.liked, [track.hash]: '' } });
     bumpCount(like.listid, 1);
     // 后台补拉真实 fileid，供后续"取消喜欢"使用
@@ -257,6 +292,16 @@ export const libraryActions = {
     }
 
     await addTracksToPlaylist(playlist.listid, tracks);
+    /*
+     * 加歌之后封面可能从「没有」变成「第一首歌的专辑封面」：
+     * - 原本是空歌单：刚加进去的第一首就是封面，直接写进缓存，立刻可见（不再请求一次）；
+     * - 原本已有歌：第一首没变，但为稳妥起见仍然失效一次，让卡片按需重取。
+     */
+    if (playlist.count === 0 && tracks[0]?.coverUrl) {
+      primePlaylistCover(playlist.gid, tracks[0].coverUrl);
+    } else {
+      invalidatePlaylistCover(playlist.gid);
+    }
     bumpCount(playlist.listid, tracks.length);
     if (playlist.isLike) {
       const liked = { ...state.liked };
@@ -264,6 +309,9 @@ export const libraryActions = {
         if (liked[track.hash] === undefined) {
           liked[track.hash] = '';
         }
+        // 同样是「服务端还没索引」的乐观更新，刷新映射时要保住
+        pendingLikes.add(track.hash);
+        pendingUnlikes.delete(track.hash);
       }
       setState({ liked });
       void refreshLikedMap().catch(() => undefined);
@@ -273,6 +321,8 @@ export const libraryActions = {
   /** 从歌单移除歌曲(需要 track.fileid)。 */
   async removeFromPlaylist(listid: string, tracks: PlayerTrack[]): Promise<void> {
     await removeTracksFromList(listid, tracks);
+    // 删掉的可能是第一首，封面会跟着变；这里拿不到 gid，整体失效一次最省事
+    invalidatePlaylistCover();
   },
 
   /**

@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
-import { StyleSheet, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 
 import { usePalette } from '@/hooks/use-palette';
 
@@ -11,23 +12,85 @@ type ArtworkProps = {
   size?: number;
   radius?: number;
   circle?: boolean;
+  /**
+   * 没有封面时用来生成占位封面的文字（一般传歌单/专辑名）。
+   *
+   * 为什么需要：新建的歌单服务端 `pic` 是空的，要等官方客户端打开一次才会生成默认封面；
+   * 在这之前列表里只显示一张灰色音符图，看起来就像「封面没加载出来」。用名称首字 +
+   * 由名称派生的渐变色，至少是一个稳定、可辨识、看起来是有意设计的封面。
+   */
+  fallbackLabel?: string;
+  /**
+   * 图片**加载失败**时的兜底地址（一般传所在歌单/专辑的封面）。
+   *
+   * 与 `fallbackLabel` 的区别：那个是「根本没有 URL」，这个是「URL 有但打不开」。
+   * 酷狗对少数曲目会返回一个 404 的封面地址（官方客户端刷新后才修好），
+   * 不兜底的话列表里就是一块灰。
+   */
+  fallbackUri?: string | null;
 };
 
-export function Artwork({ uri, size, radius = 14, circle = false }: ArtworkProps) {
+/** 从名称派生一对渐变色：同一个名字永远得到同一个封面，不随渲染顺序变化。 */
+function gradientFor(name: string, palette: { placeholderStart: string; placeholderEnd: string }) {
+  const seed = Array.from(name).reduce((acc, char) => (acc * 31 + char.charCodeAt(0)) % 360, 7);
+  // 只做轻微色相偏移，仍然落在主题的占位色系里，不刺眼
+  const tint = (color: string, shift: number) => {
+    const hex = color.replace('#', '');
+    if (hex.length !== 6) {
+      return color;
+    }
+    const r = Math.min(255, Math.max(0, parseInt(hex.slice(0, 2), 16) + shift));
+    const g = Math.min(255, Math.max(0, parseInt(hex.slice(2, 4), 16) + shift));
+    const b = Math.min(255, Math.max(0, parseInt(hex.slice(4, 6), 16) + shift));
+    return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+  };
+  const shift = Math.round((seed / 360) * 40) - 20;
+  return [tint(palette.placeholderStart, shift), tint(palette.placeholderEnd, shift)] as const;
+}
+
+export function Artwork({
+  uri,
+  size,
+  radius = 14,
+  circle = false,
+  fallbackLabel,
+  fallbackUri,
+}: ArtworkProps) {
   const palette = usePalette();
+  const [failed, setFailed] = useState(false);
+
+  // 换了地址就重置失败标记，否则同一张卡片换歌后永远停在兜底图上
+  useEffect(() => {
+    setFailed(false);
+  }, [uri]);
+
+  const resolvedUri = failed && fallbackUri ? fallbackUri : uri;
   const frameStyle = size
     ? { width: size, height: size, borderRadius: circle ? size / 2 : radius }
     : { width: '100%' as const, aspectRatio: 1, borderRadius: radius };
   const iconSize = size ? Math.max(16, Math.round(size * 0.38)) : 34;
 
-  if (!uri) {
+  if (!resolvedUri) {
+    const label = (fallbackLabel ?? '').trim();
+    const initial = label ? Array.from(label)[0] : '';
     return (
       <LinearGradient
-        colors={[palette.placeholderStart, palette.placeholderEnd]}
+        colors={
+          label
+            ? gradientFor(label, palette)
+            : [palette.placeholderStart, palette.placeholderEnd]
+        }
         start={{ x: 0, y: 0 }}
         end={{ x: 1, y: 1 }}
         style={[styles.placeholder, frameStyle]}>
-        <Ionicons name="musical-notes" size={iconSize} color={palette.textTertiary} />
+        {initial ? (
+          <Text style={[styles.initial, { color: palette.textSecondary, fontSize: iconSize }]}>
+            {initial}
+          </Text>
+        ) : (
+          <Ionicons name="musical-notes" size={iconSize} color={palette.textTertiary} />
+        )}
+
       </LinearGradient>
     );
   }
@@ -60,10 +123,30 @@ export function Artwork({ uri, size, radius = 14, circle = false }: ArtworkProps
          * 坏状态最多影响一次切换、不会在长驻实例（比如迷你播放条）上累积；
          * transition 保留，新封面该淡入还是淡入。
          */
-        key={uri}
-        source={{ uri }}
+        key={resolvedUri}
+        source={{ uri: resolvedUri as string }}
         style={StyleSheet.absoluteFill}
         contentFit="cover"
+        /*
+         * 加载失败（酷狗偶尔给 404 的封面地址）→ 换用 fallbackUri（所属歌单/专辑封面）。
+         * 只在「当前用的不是兜底图」时切一次，避免兜底图也坏时来回抖动。
+         */
+        onError={(event) => {
+          /*
+           * 诊断日志：只打末尾一段，避免把整条签名 URL 写进日志。
+           * 排查「歌单里部分封面是灰的」时，看到底是 URL 打不开、还是兜底图也打不开、
+           * 还是压根没走到这里（说明图片其实"加载成功"了，只是服务端给的就是灰图）。
+           */
+          console.warn(
+            '[artwork] 封面加载失败:',
+            String(resolvedUri).slice(-64),
+            `fallback=${fallbackUri ? '有' : '无'}`,
+            JSON.stringify(event ?? {})
+          );
+          if (!failed && fallbackUri && fallbackUri !== uri) {
+            setFailed(true);
+          }
+        }}
         /*
          * 显式声明缓存策略，不要依赖默认值。
          * memory-disk = 内存 + 磁盘两级缓存，封面下载一次后断网仍能显示。
@@ -84,5 +167,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
+  },
+  /** 无封面时用歌单名首字代替音符图标：更像「一张封面」而不是加载失败。 */
+  initial: {
+    fontWeight: '700',
   },
 });

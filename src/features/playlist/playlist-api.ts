@@ -22,6 +22,36 @@ export type PlaylistTracksPage = {
 
 export const PLAYLIST_PAGE_SIZE = 50;
 
+/**
+ * 取歌单**第一首歌**的封面。
+ *
+ * 新建的自建歌单服务端 `pic` 是空的，要等官方客户端打开一次才会生成默认封面；
+ * 在那之前列表里只能显示占位图。这里用第一首歌的专辑封面兜底 —— 和官方客户端
+ * 最终生成的封面基本一致，且立刻可用。
+ *
+ * 只为「没有封面的歌单」调用一次（调用方有缓存），不会拖慢列表。
+ */
+export async function fetchPlaylistCover(gid: string): Promise<string | null> {
+  if (!gid) {
+    return null;
+  }
+  try {
+    /*
+     * 复用详情页那条取数路径（`playlist_track_all`，pagesize = 50）。
+     *
+     * 不要单独写 `pagesize: 1` 的小请求：真机上那条拿不到歌曲（服务端对极小分页的
+     * 处理不一致），结果就是封面永远取不到、只显示占位首字。
+     */
+    const page = await fetchPlaylistTracks(gid, 1);
+    const cover = page.tracks[0]?.coverUrl ?? null;
+    console.log(`[playlist] 取封面 ${gid} → ${cover ? '成功' : '没有歌曲'}`);
+    return cover;
+  } catch (error) {
+    console.warn('[playlist] 取歌单首曲封面失败:', error);
+    return null;
+  }
+}
+
 export async function fetchPlaylistTracks(
   globalCollectionId: string,
   page: number

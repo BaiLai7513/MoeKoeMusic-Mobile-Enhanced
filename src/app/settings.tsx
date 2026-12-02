@@ -2,11 +2,13 @@ import { Ionicons } from '@expo/vector-icons';
 import Constants from 'expo-constants';
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
-import { Alert, Modal, Platform, Pressable, ScrollView, StyleSheet } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Text, View, XStack, YStack } from 'tamagui';
 
+import { ConfirmSheet } from '@/components/ui/confirm-sheet';
 import { SectionHeader } from '@/components/ui/section-header';
+import { showToast } from '@/components/ui/toast';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import { ACCENT_PRESETS, getPalette, type AccentPreset } from '@/constants/accents';
 import { MaxContentWidth, type SchemeName } from '@/constants/theme';
@@ -156,6 +158,8 @@ export default function SettingsScreen() {
   const [qualityPickerVisible, setQualityPickerVisible] = useState(false);
   // null = 还没查出来（避免闪一下错误状态）
   const [ignoringBattery, setIgnoringBattery] = useState<boolean | null>(null);
+  /** 主题化确认面板当前要显示哪一种（null = 关闭）。 */
+  const [confirmKind, setConfirmKind] = useState<'logout' | 'battery' | null>(null);
   const [batterySupported] = useState(() => isBatteryOptimizationSupported());
   const version = Constants.expoConfig?.version ?? '';
 
@@ -184,48 +188,32 @@ export default function SettingsScreen() {
    */
   function handleBatteryPress() {
     if (ignoringBattery) {
-      Alert.alert('后台保活', '本应用已加入电池优化白名单，系统不会因为省电限制后台播放。');
+      showToast('已加入电池优化白名单，系统不会限制后台播放');
       return;
     }
-
-    Alert.alert(
-      '后台保活',
-      '系统默认会对后台应用做省电限制，可能导致息屏或切到后台后播放被打断、被清理。\n\n建议把本应用加入「不优化电池」名单。',
-      [
-        { text: '以后再说', style: 'cancel' },
-        {
-          text: '去设置',
-          onPress: () => {
-            void requestIgnoreBatteryOptimizations().then((openedStandardPage) => {
-              // 国产 ROM 常拦截标准授权页，回退到应用详情页时需要告诉用户怎么手动设置
-              if (!openedStandardPage) {
-                Alert.alert(
-                  '需要手动设置',
-                  '当前系统未提供标准授权页，已打开应用详情页。\n请在「电池 / 耗电管理 / 省电策略」中把本应用设为「不限制」或「允许后台运行」。'
-                );
-              }
-            });
-          },
-        },
-      ]
-    );
+    // 主题化确认面板，替代原生 Alert（黑底白字，和 App 风格不一致）
+    setConfirmKind('battery');
   }
 
   function confirmLogout() {
-    Alert.alert('退出登录', '将清除本机保存的登录信息', [
-      { text: '取消', style: 'cancel' },
-      {
-        text: '退出',
-        style: 'destructive',
-        onPress: () => {
-          void (async () => {
-            await clearApiSession();
-            libraryActions.reset();
-            setLoggedIn(false);
-          })();
-        },
-      },
-    ]);
+    setConfirmKind('logout');
+  }
+
+  function doLogout() {
+    void (async () => {
+      await clearApiSession();
+      libraryActions.reset();
+      setLoggedIn(false);
+    })();
+  }
+
+  function goBatterySettings() {
+    void requestIgnoreBatteryOptimizations().then((openedStandardPage) => {
+      // 国产 ROM 常拦截标准授权页，回退到应用详情页时需要告诉用户怎么手动设置
+      if (!openedStandardPage) {
+        showToast('已打开应用详情页，请在电池设置里允许后台运行');
+      }
+    });
   }
 
   return (
@@ -501,6 +489,33 @@ export default function SettingsScreen() {
           </Pressable>
         </Pressable>
       </Modal>
+
+      <ConfirmSheet
+        open={confirmKind !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConfirmKind(null);
+          }
+        }}
+        destructive={confirmKind === 'logout'}
+        title={confirmKind === 'logout' ? '退出登录' : '后台保活'}
+        message={
+          confirmKind === 'logout'
+            ? '将清除本机保存的登录信息，歌单与「我喜欢」需要重新登录后才能同步。'
+            : '系统默认会对后台应用做省电限制，可能导致息屏或切到后台后播放被打断、被清理。\n\n建议把本应用加入「不优化电池」名单。'
+        }
+        cancelLabel={confirmKind === 'logout' ? '取消' : '以后再说'}
+        confirmLabel={confirmKind === 'logout' ? '退出' : '去设置'}
+        onConfirm={() => {
+          const kind = confirmKind;
+          setConfirmKind(null);
+          if (kind === 'logout') {
+            doLogout();
+          } else if (kind === 'battery') {
+            goBatterySettings();
+          }
+        }}
+      />
     </View>
   );
 }

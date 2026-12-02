@@ -6,6 +6,7 @@ import androidx.media3.common.C
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -92,7 +93,31 @@ class PlayerController(context: Context) {
                         if (loadErrorInfo.loadEventInfo.dataSpec.uri.scheme == PENDING_URI_SCHEME) {
                             return C.TIME_UNSET
                         }
-                        return super.getRetryDelayMsFor(loadErrorInfo)
+
+                        /*
+                         * 真实直链的网络错误：先**快速重试 3 次**（0.3s / 0.6s / 0.9s）。
+                         *
+                         * 真机日志里大量失败是 ERROR_CODE_IO_NETWORK_CONNECTION_FAILED，
+                         * 而解析本身是成功的 —— 说明是 CDN/网络瞬时抖动，不是地址无效。
+                         * 默认策略的退避太长（1s→2s→4s），期间用户看到的就是「卡住不出声」；
+                         * 改成短间隔快速重试，扛不过去再抛给 JS 直接跳过，两头都不耽误。
+                         */
+                        /*
+                         * 4xx（408/429 除外）= 权限/地址问题，重试没有任何意义：
+                         * 立即把错误抛给上层去跳过，别耗几秒钟在重试上。
+                         */
+                        val httpError = loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException
+                        if (httpError != null) {
+                            val code = httpError.responseCode
+                            if (code in 400..499 && code != 408 && code != 429) {
+                                return C.TIME_UNSET
+                            }
+                        }
+
+                        if (loadErrorInfo.errorCount > 2) {
+                            return C.TIME_UNSET
+                        }
+                        return 1000L * loadErrorInfo.errorCount
                     }
                 })
         )

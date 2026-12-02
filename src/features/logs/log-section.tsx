@@ -13,9 +13,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
-import { Alert, StyleSheet } from 'react-native';
+import { StyleSheet } from 'react-native';
 import { Text, XStack, YStack } from 'tamagui';
 
+import { ConfirmSheet } from '@/components/ui/confirm-sheet';
 import { SectionHeader } from '@/components/ui/section-header';
 import { showToast } from '@/components/ui/toast';
 import { usePalette } from '@/hooks/use-palette';
@@ -85,6 +86,8 @@ export function LogSettingsSection() {
   const router = useRouter();
   const stats = useLogsStats();
   const [exporting, setExporting] = useState(false);
+  /** 清空日志的二次确认（主题化面板）。 */
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   // 挂载后才知道真实占用；首帧先不显示数字，避免闪一下「0 B」。
   useEffect(() => {
@@ -104,9 +107,10 @@ export function LogSettingsSection() {
       if (result.ok) {
         refreshLogsStats();
         if (result.fallback) {
-          // 没能拉起目录选择器：文件在 App 私有目录里，必须把完整路径告诉用户，
-          // 否则「已保存」等于什么都没说（他在文件管理器里找不到）。
-          Alert.alert('已保存到应用目录', `${result.name}\n\n${result.uri}`);
+          // 没能拉起目录选择器：文件在 App 私有目录里。
+          // 路径太长放不进 toast，这里把目录名说清楚即可（完整路径已写日志）。
+          showToast(`已保存到应用目录：${result.name}`);
+          console.log(`[log] 导出到应用目录：${result.uri}`);
           return;
         }
         showToast(`已保存：${result.name}`);
@@ -117,34 +121,27 @@ export function LogSettingsSection() {
         return;
       }
       if (result.reason === 'empty') {
-        Alert.alert('暂无日志', '还没有可导出的运行日志，正常使用一会儿再试。');
+        showToast('还没有可导出的运行日志，正常使用一会儿再试');
         return;
       }
-      Alert.alert('导出失败', `写入文档失败。${result.error ?? ''}`);
+      showToast(`导出失败：${result.error ?? '写入文档失败'}`);
     } finally {
       setExporting(false);
     }
   }
 
+  /** 清空确认：用主题化面板，和歌单移除、退出登录保持同一套样式。 */
   function handleClear() {
-    const detail = stats.loaded
-      ? `将删除本机全部运行日志（${stats.fileCount} 个文件，${formatBytes(stats.totalBytes)}），且无法恢复。`
-      : '将删除本机全部运行日志，且无法恢复。';
+    setConfirmClearOpen(true);
+  }
 
-    Alert.alert('清空日志', detail, [
-      { text: '取消', style: 'cancel' },
-      {
-        text: '清空',
-        style: 'destructive',
-        onPress: () => {
-          // 先刷盘再删：否则缓冲里那几十行会在删完之后被写回来，用户会觉得「没删干净」。
-          flushLogsNow();
-          const removed = deleteAllLogs();
-          refreshLogsStats();
-          showToast(removed > 0 ? `已清空 ${removed} 个日志文件` : '没有可清空的日志');
-        },
-      },
-    ]);
+  function doClear() {
+    setConfirmClearOpen(false);
+    // 先刷盘再删：否则缓冲里那几十行会在删完之后被写回来，用户会觉得「没删干净」。
+    flushLogsNow();
+    const removed = deleteAllLogs();
+    refreshLogsStats();
+    showToast(removed > 0 ? `已清空 ${removed} 个日志文件` : '没有可清空的日志');
   }
 
   return (
@@ -183,6 +180,20 @@ export function LogSettingsSection() {
         <Divider />
         <LogRow label="清空日志" icon="trash-outline" danger onPress={handleClear} />
       </YStack>
+
+      <ConfirmSheet
+        open={confirmClearOpen}
+        onOpenChange={setConfirmClearOpen}
+        destructive
+        title="清空日志"
+        message={
+          stats.loaded
+            ? `将删除本机全部运行日志（${stats.fileCount} 个文件，${formatBytes(stats.totalBytes)}），且无法恢复。`
+            : '将删除本机全部运行日志，且无法恢复。'
+        }
+        confirmLabel="清空"
+        onConfirm={doClear}
+      />
     </YStack>
   );
 }

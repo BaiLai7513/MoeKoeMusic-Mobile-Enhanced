@@ -79,14 +79,23 @@ class MusicPlayerService : MediaSessionService() {
             when (playerCommand) {
                 Player.COMMAND_SEEK_TO_NEXT,
                 Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> {
-                    Log.i(TAG, "收到「下一首」命令，转发给 JS")
+                    /*
+                     * **原生立即切歌**，再把事件转发给 JS 做状态同步。
+                     *
+                     * 之前只转发、不推进，等于把切歌交给 JS 的兜底逻辑（等 500ms+700ms
+                     * 确认原生没动才自己 skip）—— 这就是后台按键要等 ~2 秒的直接原因。
+                     * 现在按钮一按下原生就前进；下一首的直链已由 prefetchNextNative 预取，
+                     * 事件到达 JS 时只需认领。
+                     */
+                    Log.i(TAG, "收到「下一首」命令，交给 JS 决定下一首")
+                    // 随机顺序由 JS 的洗牌袋决定，原生不能自己顺序推进
                     commandListener?.invoke("next")
                     return SessionResult.RESULT_SUCCESS
                 }
 
                 Player.COMMAND_SEEK_TO_PREVIOUS,
                 Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> {
-                    Log.i(TAG, "收到「上一首」命令，转发给 JS")
+                    Log.i(TAG, "收到「上一首」命令，交给 JS 决定")
                     commandListener?.invoke("previous")
                     return SessionResult.RESULT_SUCCESS
                 }

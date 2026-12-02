@@ -2,12 +2,13 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { startTransition, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, FlatList, Keyboard, StyleSheet, TextInput, View as RNView } from 'react-native';
+import { FlatList, Keyboard, StyleSheet, TextInput, View as RNView } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Spinner, Text, View, XStack, YStack } from 'tamagui';
 
 import { Artwork } from '@/components/ui/artwork';
 import { BatchDownloadBar } from '@/components/ui/batch-download-bar';
+import { ConfirmSheet } from '@/components/ui/confirm-sheet';
 import { MiniPlayer, MINI_PLAYER_HEIGHT } from '@/components/ui/mini-player';
 import { SongListItem } from '@/components/ui/song-list-item';
 import { showToast } from '@/components/ui/toast';
@@ -75,6 +76,9 @@ export default function PlaylistScreen() {
   const [keyword, setKeyword] = useState('');
   // 批量移除进行中：批量条会显示 spinner，同时挡住重复确认
   const [removing, setRemoving] = useState(false);
+  /** 批量移除的二次确认（主题化面板，替代系统 Alert）。 */
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const [confirmRemoveTargets, setConfirmRemoveTargets] = useState<PlayerTrack[]>([]);
 
   const library = useLibrary();
   // 自己的歌单(含"我喜欢")才允许移除歌曲;listid 是写操作专用 ID
@@ -227,21 +231,9 @@ export default function PlaylistScreen() {
       return;
     }
 
-    const isLike = removablePlaylist.isLike;
-    Alert.alert(
-      isLike ? '取消喜欢' : '从歌单移除',
-      isLike
-        ? `确定取消喜欢选中的 ${targets.length} 首歌？取消后它们会从「我喜欢」中移除。`
-        : `确定从「${removablePlaylist.name}」移除选中的 ${targets.length} 首歌？此操作不可撤销。`,
-      [
-        { text: '取消', style: 'cancel' },
-        {
-          text: isLike ? '取消喜欢' : '移除',
-          style: 'destructive',
-          onPress: () => void handleBatchRemove(targets),
-        },
-      ]
-    );
+    // 用主题化的 ConfirmSheet 而不是系统 Alert（原生黑底白字和 App 完全两个风格）
+    setConfirmRemoveTargets(targets);
+    setConfirmRemoveOpen(true);
   }
 
   /**
@@ -432,7 +424,20 @@ export default function PlaylistScreen() {
   const fallbackName = typeof params.name === 'string' ? params.name : '';
   const fallbackCover = typeof params.cover === 'string' && params.cover ? params.cover : null;
   const title = state.info?.name || fallbackName || '歌单';
-  const coverUrl = state.info?.coverUrl ?? fallbackCover;
+  /*
+   * 顶部封面**只钉住第一次拿到的那个地址**。
+   *
+   * 进页面时它会经历「路由参数 → 接口返回 → 第一首歌」几档，每换一次地址 `Artwork`
+   * 就要重挂载原生 image view（key 跟着 uri 变），肉眼就是封面闪一下。
+   * 第一次拿到非空地址后就固定下来，后续再变也不换 —— 代价是极端情况下封面可能
+   * 停在较早的那个地址上，但可以接受，闪烁是每次都看得见的。
+   */
+  const headerCoverRef = useRef<string | null>(null);
+  const computedCover = state.info?.coverUrl ?? fallbackCover ?? state.tracks[0]?.coverUrl ?? null;
+  if (!headerCoverRef.current && computedCover) {
+    headerCoverRef.current = computedCover;
+  }
+  const coverUrl = headerCoverRef.current ?? computedCover;
   const activeHash = track?.hash;
   const listBottomInset = insets.bottom + (hasTrack ? MINI_PLAYER_HEIGHT + 26 : 16) + 16;
 
@@ -714,6 +719,7 @@ export default function PlaylistScreen() {
             track={item.track}
             rank={item.index + 1}
             active={item.track.hash === activeHash}
+            fallbackCover={coverUrl}
             onPress={() => playFrom(item.index)}
             onMore={() => setActionTrack(item.track)}
             selectMode={batch.selectMode}
@@ -756,6 +762,26 @@ export default function PlaylistScreen() {
           </RNView>
         </RNView>
       )}
+
+      <ConfirmSheet
+        open={confirmRemoveOpen}
+        onOpenChange={setConfirmRemoveOpen}
+        destructive
+        busy={removing}
+        title={removablePlaylist?.isLike ? '取消喜欢' : '从歌单移除'}
+        message={
+          removablePlaylist?.isLike
+            ? `确定取消喜欢选中的 ${confirmRemoveTargets.length} 首歌？取消后它们会从「我喜欢」中移除。`
+            : `确定从「${removablePlaylist?.name ?? '这个歌单'}」移除选中的 ${
+                confirmRemoveTargets.length
+              } 首歌？此操作不可撤销。`
+        }
+        confirmLabel={removablePlaylist?.isLike ? '取消喜欢' : '移除'}
+        onConfirm={() => {
+          setConfirmRemoveOpen(false);
+          void handleBatchRemove(confirmRemoveTargets);
+        }}
+      />
     </View>
   );
 }

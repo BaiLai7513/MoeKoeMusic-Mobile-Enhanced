@@ -523,6 +523,13 @@ export type SilentVipClaimOptions = {
    * 但状态必须登记下来，否则胶囊要等到下次拉资料才会变灰 —— 中间用户会以为没成功而再点一次。
    */
   onUpgraded?: () => void;
+  /**
+   * 第二步（升级概念版）**没成功**：风控、网络、或请求在领取瞬间被打断。
+   *
+   * 升级是「一天一次」的额度，失败不会自动重来；用户唯一能自救的动作是去「我的」页
+   * 手动点一次（`claimSvip`，独立额度、立即发请求）。所以要明确提示，而不是只写日志。
+   */
+  onUpgradeFailed?: (outcome: SvipUpgradeOutcome) => void;
 };
 
 /** 领取成功提示文案（集中一处，避免多个调用点写歪）。 */
@@ -536,6 +543,14 @@ export const VIP_CLAIMED_TOAST = '已自动领取 1 天畅听 VIP';
  * 不提示的话，他只会以为这条链路又坏了 —— 上次「自动领取失效」的抱怨就是这么来的。
  */
 export const VIP_MANUAL_CLAIM_HINT_TOAST = '今天的自动领取没成功，请点「我的」页 SVIP 手动领取一次';
+
+/**
+ * 升级（VIP → 概念版）没完成时的提示文案。
+ *
+ * 与领取失败分开：畅听已经领到了，用户能听歌，只是概念版没升上去 —— 文案要说清这一点，
+ * 否则用户会以为整条链路都失败了。
+ */
+export const VIP_MANUAL_UPGRADE_HINT_TOAST = '自动升级概念版未完成，请点「我的」页 SVIP 手动升级一次';
 
 /** 第二步（升级概念版）的按天标记：**自动与手动各一份**，互不占用。 */
 const UPGRADE_BUDGET_KEYS = {
@@ -1073,7 +1088,16 @@ async function runAutoUpgrade(day: string): Promise<void> {
       return;
     }
 
-    const upgrade = await attemptSvipUpgrade('auto');
+    let upgrade: SvipUpgradeOutcome;
+    try {
+      upgrade = await attemptSvipUpgrade('auto');
+    } catch (error) {
+      // 请求被打断（切后台/切网）会走到这里：结果未知，交给用户手动补一次
+      console.warn('[vip] 自动升级请求异常（可能被打断）:', error);
+      lastOptions?.onUpgradeFailed?.('failed');
+      return;
+    }
+
     if (upgrade === 'claimed' || upgrade === 'already') {
       // 自动路径刻意不弹 toast（每一步都弹会变成骚扰），日志是唯一痕迹
       console.log('[vip] 已自动升级为概念版（SVIP）');
@@ -1081,7 +1105,8 @@ async function runAutoUpgrade(day: string): Promise<void> {
       return;
     }
 
-    console.log(`[vip] 自动升级没有完成（${upgrade}），回前台会补做一次`);
+    console.log(`[vip] 自动升级没有完成（${upgrade}），提示用户手动升级`);
+    lastOptions?.onUpgradeFailed?.(upgrade);
   } finally {
     upgradeInFlight = false;
   }

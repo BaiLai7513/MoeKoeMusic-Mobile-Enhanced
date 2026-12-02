@@ -336,6 +336,7 @@ export function TrackCollectionScreen({
             track={item}
             rank={showRank ? index + 1 : undefined}
             active={item.hash === activeHash}
+            fallbackCover={coverUrl}
             onPress={() => playFrom(index)}
             onMore={() => setActionTrack(item)}
             selectMode={batch.selectMode}

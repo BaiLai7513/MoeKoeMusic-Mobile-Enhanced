@@ -19,6 +19,7 @@ import {
   scheduleSilentVipClaim,
   takeAutoClaimFailureReminder,
   VIP_CLAIMED_TOAST,
+  VIP_MANUAL_UPGRADE_HINT_TOAST,
 } from './vip-silent-claim';
 
 /**
@@ -126,10 +127,35 @@ function handleDailyFailed(outcome: 'risk' | 'failed'): void {
 }
 
 /** 五条触发动共用同一份回调，避免某条路少登记一个状态。 */
+/** 升级提示的节流：同一条提示 10 分钟内只弹一次（回前台会重试，别反复打扰）。 */
+let upgradeHintAt = 0;
+const UPGRADE_HINT_INTERVAL_MS = 10 * 60 * 1000;
+
+/**
+ * 第二步（升级概念版）没完成 —— 提示用户手动升级一次。
+ *
+ * 与领取失败的提示分开：畅听已经到手，用户能听歌，只是概念版没升上去。
+ * 后台（闹钟叫醒）不弹：那时没人看得到，回前台会由 `resumeAutoUpgrade` 再试，
+ * 仍然失败才会在这里提示。
+ */
+function handleUpgradeFailed(): void {
+  if (AppState.currentState !== 'active') {
+    console.log('[vip] 后台升级未完成，回前台再试');
+    return;
+  }
+
+  if (Date.now() - upgradeHintAt < UPGRADE_HINT_INTERVAL_MS) {
+    return;
+  }
+  upgradeHintAt = Date.now();
+  showToast(VIP_MANUAL_UPGRADE_HINT_TOAST);
+}
+
 const CLAIM_OPTIONS = {
   onDailyStep: handleDailyStep,
   onDailyFailed: handleDailyFailed,
   onUpgraded: handleUpgraded,
+  onUpgradeFailed: handleUpgradeFailed,
 };
 
 /**

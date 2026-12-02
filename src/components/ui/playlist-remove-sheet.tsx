@@ -10,7 +10,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Spinner, Text, XStack, YStack } from 'tamagui';
 
-import { Artwork } from '@/components/ui/artwork';
+import { PlaylistCover } from '@/components/ui/playlist-cover';
 import type { LibraryPlaylist } from '@/features/library/store';
 import { usePalette } from '@/hooks/use-palette';
 
@@ -157,7 +157,13 @@ export function PlaylistRemoveSheet({
                 contentContainerStyle={styles.confirmContent}
                 showsVerticalScrollIndicator={false}>
                 <YStack alignItems="center" justifyContent="center" gap={13} paddingHorizontal={8}>
-                  <Artwork uri={pending.coverUrl} size={62} radius={16} />
+                  <PlaylistCover
+                    gid={pending.gid}
+                    name={pending.name}
+                    uri={pending.coverUrl}
+                    size={62}
+                    radius={16}
+                  />
                   <Text
                     color={palette.text}
                     fontSize={16}
@@ -248,7 +254,7 @@ export function PlaylistRemoveSheet({
                         setError('');
                       }
                     }}>
-                    <Artwork uri={item.coverUrl} size={44} radius={11} />
+                    <PlaylistCover gid={item.gid} name={item.name} uri={item.coverUrl} size={44} radius={11} />
                     <YStack flex={1} gap={2}>
                       <Text color={palette.text} fontSize={14.5} fontWeight="600" numberOfLines={1}>
                         {item.name}
