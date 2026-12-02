@@ -87,7 +87,7 @@ cd android && ./gradlew :app:assembleRelease
 
 > ⚠️ **关于签名**
 >
-> 从 **1.0.4** 起使用独立的 release 密钥签名。因此：
+> 从 **1.0.4** 起使用独立的 release 密钥签名
 
 ---
 
