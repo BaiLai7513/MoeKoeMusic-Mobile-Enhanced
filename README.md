@@ -87,10 +87,6 @@ cd android && ./gradlew :app:assembleRelease
 > ⚠️ **关于签名**
 >
 > 从 **1.0.4** 起使用独立的 release 密钥签名。因此：
->
-> - **升级到 1.0.4 需要先卸载旧版**，再安装（会丢失登录态与已下载歌曲）；
-> - 或使用 root + 核心破解类工具（如 LSPosed 的 Core Patch）绕过签名校验覆盖安装；
-> - Releases 里同时提供一份沿用旧签名的兼容包 `…-legacy-sign.apk`，可直接覆盖升级，用于不方便卸载的场景。
 
 ---
 
