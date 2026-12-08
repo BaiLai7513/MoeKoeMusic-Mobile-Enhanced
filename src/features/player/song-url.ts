@@ -399,19 +399,6 @@ export async function resolveSongSource(
   syncNativeResolver(target);
 
   /*
-   * **原生解析优先**：同样的 `/v6/priv_url` + 同样的签名，但跑在 Kotlin 侧。
-   *
-   * 好处：不占 JS 线程、不受 JS 冻结影响，跨桥也少一次；
-   * 失败（未登录/签名边界/网络）自动回落到下面的 JS 流程，行为不变。
-   */
-  const nativeSource = await tryResolveViaNative(track, target);
-  if (nativeSource) {
-    void writeCache(SOURCE_CACHE_PREFIX + track.hash, nativeSource);
-    console.log(`[songurl] ${track.title} → ${nativeSource.quality} 解析成功（原生解析）`);
-    return nativeSource;
-  }
-
-  /*
    * 其次 `/v6/priv_url`（api 里的 `song_url_new`）：**一次请求带回全部音质的直链**。
    *
    * 参考 md3Music 的做法 —— 它用这个接口取 `qualities[9]` 数组，再按需挑档，
@@ -588,6 +575,19 @@ export async function resolveSongSource(
   if (lastStatus === 3) {
     console.warn(`[songurl] ${track.title} 无版权（status=3），不再尝试缓存直链`);
     throw new PlaybackUnavailableError('这首歌暂无版权，无法播放', 'copyright');
+  }
+
+  /*
+   * 原生解析**兜底**（JS 各档都失败后才用）。
+   *
+   * 1.0.5 是原生优先 → 「我喜欢」里雲雀/夏夜の蝉鸣被解析成另一首歌；
+   * 改成 JS 优先后这两首正常。原生只保留兜底能力，兼顾后台 JS 冻结的场景。
+   */
+  const nativeFallback = await tryResolveViaNative(track, target);
+  if (nativeFallback) {
+    void writeCache(SOURCE_CACHE_PREFIX + track.hash, nativeFallback);
+    console.log(`[songurl] ${track.title} → ${nativeFallback.quality} 解析成功（原生兜底）`);
+    return nativeFallback;
   }
 
   // 离线兜底：改用上次解析出的直链。
