@@ -1041,7 +1041,18 @@ function pickNextIndex(step: 1 | -1, auto: boolean): number {
  * 与 [loadTrackAt] 的区别：**不重建播放列表**，因为 ExoPlayer 已经自己切过去了，
  * 重建会导致当前曲目重新加载。这里只同步 JS 侧状态并继续预解析。
  */
+/** 最近一次认领的 (index,mediaId) 指纹：同一次切换被重复回调时只处理一次。 */
+let lastAdoptFingerprint = '';
+let lastAdoptAt = 0;
+
 function adoptNativeIndex(index: number) {
+  const fingerprint = String(index);
+  const now = Date.now();
+  if (fingerprint === lastAdoptFingerprint && now - lastAdoptAt < 300) {
+    return;
+  }
+  lastAdoptFingerprint = fingerprint;
+  lastAdoptAt = now;
   const { queue } = playerStore.getState();
   const track = queue[index];
   if (!track) {
