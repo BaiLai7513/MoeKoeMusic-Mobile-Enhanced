@@ -4,6 +4,7 @@ import { getSessionSnapshot } from '@/lib/kugou-api/session';
 import { PlayerManager } from './PlayerManager';
 import { readCache, writeCache } from '@/lib/offline-cache';
 import { getCurrentAudioQuality } from '@/features/settings/store';
+import { searchSongs } from '@/features/search/search-api';
 
 import {
   AUDIO_QUALITIES,
@@ -62,6 +63,7 @@ export class PlaybackUnavailableError extends Error {
   }
 }
 
+type ResolvedSongSourceX = 0;
 export type ResolvedSongSource = {
   uri: string;
   durationMs: number;
@@ -370,7 +372,7 @@ async function tryResolveViaPrivUrl(
   }
 }
 
-export async function resolveSongSource(
+async function resolveSongSourceRaw(
   track: PlayerTrack,
   options?: { quality?: AudioQuality }
 ): Promise<ResolvedSongSource> {
@@ -595,12 +597,7 @@ export async function resolveSongSource(
   // 这不是「假装成功」——播放缓存的键是歌曲 hash，只要这首歌之前播过、
   // 音频已落盘，CacheDataSource 就会直接从本地读出来，根本不需要这个 URL 可达。
   // 如果这首歌没缓存过，后续仍会正常报错，与不兜底时的结果一致。
-  const cachedSource = await readCache<ResolvedSongSource>(SOURCE_CACHE_PREFIX + track.hash);
-  if (cachedSource?.uri) {
-    console.log(`[songurl] ${track.title} 在线解析失败，改用上次的直链（离线重放）`);
-    return cachedSource;
-  }
-
+  // 按需求：在线为准，不再回放旧直链（离线听用下载的本地文件）
   throw new PlaybackUnavailableError('这首歌需要 VIP 或暂不可播放', 'vip');
 }
 
@@ -608,4 +605,31 @@ export async function resolveSongSource(
 function guessExtension(uri: string): string {
   const match = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(uri);
   return match ? match[1].toLowerCase() : 'mp3';
+}
+
+
+/** 对照日志：解析时长 vs 列表时长，并打印同名搜索结果的 hash（用于定位「喜欢列表 hash 错」）。 */
+export async function resolveSongSource(
+  track: PlayerTrack,
+  options?: { quality?: AudioQuality }
+): Promise<ResolvedSongSource> {
+  const source = await resolveSongSourceRaw(track, options);
+  const expected = track.durationMs ?? 0;
+  if (expected > 5000 && source.durationMs > 5000 && Math.abs(source.durationMs - expected) > 8000) {
+    console.warn(
+      `[diag] 解析时长不符：${track.title} 接口 ${Math.round(expected / 1000)}s / 音频 ${Math.round(
+        source.durationMs / 1000
+      )}s（列表 hash=${track.hash.slice(0, 10)}）`
+    );
+    try {
+      const page = await searchSongs(track.title, 1);
+      const hit = page.tracks.slice(0, 5).map(
+        (item) => `${item.hash.slice(0, 10)}=${Math.round((item.durationMs ?? 0) / 1000)}s`
+      );
+      console.warn(`[diag] 同名搜索结果：${hit.join(' | ')}`);
+    } catch (error) {
+      console.warn('[diag] 搜索对照失败:', error);
+    }
+  }
+  return source;
 }

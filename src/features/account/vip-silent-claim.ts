@@ -1246,13 +1246,19 @@ function runSilentVipClaim(trigger: ClaimTrigger): boolean {
        */
       const autoDay = await readAutoClaimDay();
       if (autoDay === null) {
-        // 读不到记录就无法保证「一天一次」这条硬上限：宁可这次不领（回前台还会再来）
-        return;
+        /*
+         * 读不到「今天领过没有」不等于今天领过了。
+         *
+         * 真机日志：本地这条按天记录读不出来（SecureStore 解不开/被清）时，
+         * 这里直接 return，导致自动领取**永远不触发**，用户只能手动点。
+         * 改成继续尝试：一天一次由服务端强制，多发一次最多返回 already。
+         */
+        console.warn('[vip] 读不到今日领取记录，仍按「今天没领过」继续尝试');
       }
 
       const now = nowMs;
 
-      if (autoDay.day === startedDay) {
+      if (autoDay?.day === startedDay) {
         // 今天那一发已经用过（成功 / 失败 / 结果未知）：安静退出。
         // 这条路径每次回前台、每次开播都会走到，打日志只会把真正的事件淹掉。
         await commitVipDeadline(nextDailyRetryAt(now));
