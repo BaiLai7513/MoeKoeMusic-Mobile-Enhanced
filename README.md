@@ -109,6 +109,11 @@ cd android && ./gradlew :app:assembleRelease
 
 ---
 
+## 推荐功能更丰富的的酷狗同类项目
+KA Music:https://github.com/umr-xiaomai/kgka_Music_hl
+
+
+
 ## 开源协议
 
 **[GPL-2.0](LICENSE)** —— 继承自上游项目。
