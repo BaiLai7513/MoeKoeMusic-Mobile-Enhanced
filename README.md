@@ -111,6 +111,7 @@ cd android && ./gradlew :app:assembleRelease
 
 ## 推荐功能更丰富的的酷狗同类项目
 KA Music:https://github.com/umr-xiaomai/kgka_Music_hl
+MD3Music:https://github.com/zzyoxml/md3Music
 
 
 
