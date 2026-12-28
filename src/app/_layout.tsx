@@ -10,6 +10,7 @@ import { hydrateSettings, useSettingsHydrated } from '@/features/settings/store'
 import { installLogCapture } from '@/features/logs/capture';
 import { syncFromStorage } from '@/features/account/vip-claim-state';
 import { attachVipClaimTriggers } from '@/features/account/vip-play-claim';
+import { initNativePlayerBridge } from '@/features/system/native-player-bridge';
 import { ToastHost } from '@/components/ui/toast';
 import { useEffectiveScheme, usePalette } from '@/hooks/use-palette';
 import { tamaguiConfig } from '../../tamagui.config';
@@ -26,6 +27,9 @@ void syncFromStorage();
 // 「该不该领」只看 vip-deadline 里那一个截止时间戳；这里只做接线，节流与接口边界见
 // vip-play-claim / vip-silent-claim / vip-deadline 的文件头。
 attachVipClaimTriggers();
+// 原生 → JS 事件桥：Compose 全屏页的操作指令 / 原生歌单变更回流到 JS store。
+// 模块内部幂等（模块加载时已自动订阅一次），这里在根布局模块作用域再显式初始化一次。
+initNativePlayerBridge();
 
 export default function RootLayout() {
   const hydrated = useSettingsHydrated();

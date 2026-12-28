@@ -168,6 +168,26 @@ async function refreshLibrary(): Promise<void> {
   return refreshPromise;
 }
 
+/**
+ * 刚加入「我喜欢」后服务端索引有延迟（实测约 1~2 秒）：立刻刷新的映射里可能还没有
+ * 这首歌的 fileid。这里在 2.2 秒后补刷一次，保证随后点「取消喜欢」能拿到 fileid。
+ * 每个 hash 只排一次；服务端已回填（liked[hash] 非空）或 pending 已清时不再刷。
+ */
+const likedRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function scheduleLikedRefreshRetry(hash: string): void {
+  if (likedRetryTimers.has(hash)) {
+    return;
+  }
+  const timer = setTimeout(() => {
+    likedRetryTimers.delete(hash);
+    if (pendingLikes.has(hash) && !state.liked[hash]) {
+      void refreshLikedMap().catch(() => undefined);
+    }
+  }, 2200);
+  likedRetryTimers.set(hash, timer);
+}
+
 async function ensureLibrary(): Promise<void> {
   if (state.status === 'ready') {
     return;
@@ -208,6 +228,14 @@ async function removeTracksFromList(listid: string, tracks: PlayerTrack[]): Prom
 
   const like = getLikePlaylist();
   if (like?.listid === listid) {
+    /*
+     * 服务端删歌约 1~2 秒后才生效：这期间若有刷新映射，旧结果会把歌加回 liked
+     * （红心重新亮起）。和单曲取消喜欢一样记进 pendingUnlikes，刷新时压住。
+     */
+    for (const track of removable) {
+      pendingUnlikes.add(track.hash);
+      pendingLikes.delete(track.hash);
+    }
     const liked = { ...state.liked };
     for (const track of removable) {
       delete liked[track.hash];
@@ -245,6 +273,12 @@ export const libraryActions = {
         fileid = state.liked[track.hash] ?? '';
       }
       if (!fileid) {
+        // 服务端索引有延迟（新加的歌约 1~2 秒才进 playlist_track_all）：等一会儿再刷一次。
+        await new Promise<void>((resolve) => setTimeout(resolve, 1400));
+        await refreshLikedMap();
+        fileid = state.liked[track.hash] ?? '';
+      }
+      if (!fileid) {
         throw new Error('暂时无法移出，请稍后再试');
       }
 
@@ -265,8 +299,9 @@ export const libraryActions = {
     pendingUnlikes.delete(track.hash);
     setState({ liked: { ...state.liked, [track.hash]: '' } });
     bumpCount(like.listid, 1);
-    // 后台补拉真实 fileid，供后续"取消喜欢"使用
+    // 后台补拉真实 fileid，供后续"取消喜欢"使用；服务端索引有延迟时再补刷一次。
     void refreshLikedMap().catch(() => undefined);
+    scheduleLikedRefreshRetry(track.hash);
     return 'liked';
   },
 
@@ -315,6 +350,9 @@ export const libraryActions = {
       }
       setState({ liked });
       void refreshLikedMap().catch(() => undefined);
+      for (const track of tracks) {
+        scheduleLikedRefreshRetry(track.hash);
+      }
     }
   },
 

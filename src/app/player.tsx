@@ -34,6 +34,7 @@ import { useSleepTimer } from '@/features/player/sleep-timer';
 import { playerActions, usePlayer, usePlayerProgress } from '@/features/player/store';
 import type { PlayMode } from '@/features/player/types';
 import { usePlaybackRate } from '@/features/settings/store';
+import { isPlayerPreviewAvailable, openPlayerPreview } from '@/features/system/player-preview';
 import { useIsDark, usePalette } from '@/hooks/use-palette';
 import { formatClock, formatLongClock } from '@/lib/format';
 import { shareTrack } from '@/lib/share';
@@ -306,6 +307,15 @@ export default function PlayerScreen() {
    */
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const player = usePlayer();
+  const [previewAvailable, setPreviewAvailable] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    void isPlayerPreviewAvailable().then((available) => {
+      if (mounted) setPreviewAvailable(available);
+    });
+    return () => { mounted = false; };
+  }, []);
 
   const [pageIndex, setPageIndex] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -560,7 +570,26 @@ export default function PlayerScreen() {
               ))}
             </XStack>
           </YStack>
-          <View width={40} height={40} />
+          {previewAvailable ? (
+            <XStack
+              width={40}
+              height={40}
+              borderRadius={20}
+              alignItems="center"
+              justifyContent="center"
+              accessibilityRole="button"
+              accessibilityLabel="原生播放页预览"
+              pressStyle={{ opacity: 0.6, scale: 0.92 }}
+              onPress={() => {
+                void openPlayerPreview().then((opened) => {
+                  if (!opened) showToast('无法打开原生播放页预览');
+                });
+              }}>
+              <Ionicons name="phone-portrait-outline" size={21} color={palette.textSecondary} />
+            </XStack>
+          ) : (
+            <View width={40} height={40} />
+          )}
         </XStack>
 
         {/* 封面 / 歌词 双页 */}

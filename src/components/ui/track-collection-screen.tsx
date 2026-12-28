@@ -138,7 +138,9 @@ export function TrackCollectionScreen({
           ...current,
           loading: false,
           loadingMore: false,
-          hasMore: page === 1 ? current.hasMore : false,
+          // 加载下一页失败不能把 hasMore 写成 false：那样列表会静默截断、上滑也不再触发
+          // onEndReached（无重试入口）。保留 hasMore，用户再次上滑即可重试本页。
+          hasMore: current.hasMore,
           error: error instanceof Error ? error.message : '内容加载失败',
         }));
       });

@@ -1,11 +1,10 @@
 import { AppState } from 'react-native';
 import { useSyncExternalStore } from 'react';
 
-import { getCurrentPlaybackRate, settingsActions } from '@/features/settings/store';
+import { getCurrentAudioQuality, getCurrentPlaybackRate, settingsActions } from '@/features/settings/store';
 
 import {
   buildQueueItem,
-  onNativeCommand,
   onNativeState,
   pendingUri,
   PlayerManager,
@@ -14,9 +13,22 @@ import {
 } from './PlayerManager';
 import { loadLyricLines } from './lyrics';
 import type { PlaybackRate } from './playback-rate';
-import { PlaybackUnavailableError, resolveSongSource } from './song-url';
+import { PlaybackUnavailableError, resolveSongSource, syncNativeResolver } from './song-url';
 import type { LyricLine, LyricsStatus, PlayMode, PlayerTrack } from './types';
+import { remapByHashes, restoreQueueHashes, shuffleQueueHashes } from './queue-order';
 
+/**
+ * 播放状态 store —— 路线 A（原生状态机下沉）之后的权威分布：
+ *
+ * - 原生 Kotlin（PlayerModule / Media3）：直链解析与预取/重试调度、播放模式与固定随机顺序、
+ *   队列顺序与当前下标、playWhenReady、terminal 失败状态；通过 `MoeKoePlayer:state` 快照事件回流。
+ * - 本文件：快照镜像（playerStore / progressStore）+ 用户指令转发（playerActions）+ 业务钩子
+ *   （onPlaybackStart / onVipBlockedPlayback / 回前台续补）+ 终止失败后的**一次** JS 自愈
+ *   （retryTerminalFailureOnce：完整 JS 兜底链 + VIP 归因/领取，这是唯一保留的 JS 解析入口）。
+ *
+ * 快照带 `nativeOwnsWork: true` 时走原生路径。下面标注「旧 JS 路径」的分支只在快照未声明
+ * nativeOwnsWork（探测失败 / 旧原生模块）时才走到，保留作回退；真机验证通过后可删。
+ */
 export type PlayerState = {
   queue: PlayerTrack[];
   index: number;
@@ -130,6 +142,21 @@ playerStore.subscribe(() => {
   }
 });
 
+const appForegroundListeners = new Set<() => void>();
+
+/**
+ * 订阅「回到前台」（AppState 变为 active）。
+ *
+ * 与 onPlaybackStart 同款轻量回调：用于后台被冻结/断网中断后的续做
+ * （如「播放全部」的分页补齐）。订阅方异常不影响回前台的状态对齐。
+ */
+export function onAppForeground(listener: () => void): () => void {
+  appForegroundListeners.add(listener);
+  return () => {
+    appForegroundListeners.delete(listener);
+  };
+}
+
 /**
  * 订阅「开始播放歌曲」。回调会在开播与切歌时触发，**频率由调用方自己去重** ——
  * 这里刻意不做节流，因为「多频繁算合理」是业务的事（见 vip-silent-claim 的三层节流）。
@@ -157,50 +184,26 @@ export function onPlaybackStart(listener: () => void): () => void {
 // 之后无论是系统拉起还是用户手动继续播，音量还停在 0 就是「在放但没声音」。
 onPlaybackStart(() => {
   void PlayerManager.setRate(getCurrentPlaybackRate());
-  void PlayerManager.setVolume(1);
 });
 
 let loadSequence = 0;
-let failStreak = 0;
 
-/**
- * 「硬失败」的连续计数：无版权、本地文件缺失。
+/*
+ * 用户「想不想让它出声」的意图。
  *
- * 这类失败重试没有意义（领不领 VIP 都一样放不了），所以不能和网络抖动共用同一个 6 次上限：
- * 前面几首网络失败把 failStreak 顶满后，后面遇到无版权的歌就会一直卡住不跳。
- * 单独计数、单独放宽上限，播到一首正常的歌就清零。
+ * - 点歌 / 播全部 / 重试 / 恢复 → true；显式暂停或原生侧暂停（通知栏、锁屏、耳机）→ false；
+ * - 切歌解析完成、真正下发 setPlaylist / seekToIndex 时按它决定 autoPlay：解析期间用户按了
+ *   暂停，结果只加载不自动起播（对齐「暂停中切歌不意外开播」）；
+ * - 只用原生 playWhenReady 的「变化」来同步，避免旧曲的暂停状态把刚点歌的意图冲掉。
  */
-let hardFailStreak = 0;
+let wantPlay = false;
+let lastNativePlayWhenReady: boolean | null = null;
 
-/** 切歌看门狗已经补救过的曲目 hash：同一首只补一次，避免反复重建。 */
-let lastSkipWatchdogHash = '';
-
-/** 切歌序号：连按下一首时，只有最后一次生效，避免多路解析互相抢播放器。 */
-let skipSeq = 0;
-
-/**
- * 已经下发给原生的播放模式。
- *
- * 重复设置同一个模式会让 media3 重新发布一次 MediaItem（通知栏封面就再刷一次），
- * 而 `loadTrackAt` 每次重建都会顺手调一次 setPlaybackMode —— 这就是「有的歌封面
- * 刷两次、有的只刷一次」的一个来源。这里记住当前已生效的模式，相同就跳过。
- */
-let appliedPlaybackMode: PlayMode | null = null;
-
-function applyPlaybackMode(mode: PlayMode): Promise<void> {
-  if (appliedPlaybackMode === mode) {
-    return Promise.resolve();
-  }
-  const previous = appliedPlaybackMode;
-  appliedPlaybackMode = mode;
-  return PlayerManager.setPlaybackMode(mode).catch((error: unknown) => {
-    // 失败了要还原记录，否则之后同模式就再也不会下发了
-    appliedPlaybackMode = previous;
-    throw error;
-  });
+let modeWrites = 0;
+async function applyPlaybackMode(mode: PlayMode): Promise<void> {
+  modeWrites++;
+  try { await PlayerManager.setPlaybackMode(mode); } finally { modeWrites--; }
 }
-
-
 
 /** 失败原因的展示文案：日志里要能一眼看出是「无版权」还是「网络」，别再一律写成播放失败。 */
 function failureReasonText(error: unknown): string {
@@ -214,12 +217,24 @@ function failureReasonText(error: unknown): string {
     if (error.reason === 'local-missing') {
       return '本地文件缺失';
     }
+    if (error.reason === 'risk') {
+      return '账号触发安全验证';
+    }
+    if (error.reason === 'timeout') {
+      return '解析超时';
+    }
+    if (error.reason === 'network') {
+      return '网络异常';
+    }
   }
   return '解析失败';
 }
-let advanceTimer: ReturnType<typeof setTimeout> | null = null;
 // 每次“建立新队列”都会自增；后台补齐歌单剩余曲目时靠它判断队列是否已被替换。
 let queueGeneration = 0;
+let baseQueueHashes: string[] = [];
+let shuffleActive = false;
+let shuffleSeed = 0;
+let queueComplete = false;
 // 追加队列是否在进行中（进程内串行化，避免 JS 长度与原生长度错位）。
 let appendingQueue = false;
 
@@ -292,19 +307,20 @@ let appInForeground = AppState.currentState === 'active';
  * 依赖这张表判断「ready」—— 如果表里留着过期链接，就会选了首「看着 ready」的歌，
  * 切过去反而报错。超过 TTL 一律视为未解析。
  */
-const resolvedUris = new Map<number, { uri: string; at: number }>();
+const resolvedUris = new Map<string, { uri: string; at: number }>();
 
 /** 与 `uriByHash` 保持同一个 TTL，避免两套缓存口径不一致。 */
 const RESOLVED_URI_TTL_MS = 20 * 60 * 1000;
 
 /** 取下标对应的直链；过期或不存在返回 null。 */
 function getResolvedUri(index: number): string | null {
-  const entry = resolvedUris.get(index);
-  if (!entry) {
-    return null;
-  }
+  const track = playerStore.getState().queue[index];
+  if (!track || playlistHashes[index] !== track.hash) return null;
+  if (track.source === 'local' && track.localUri) return track.localUri;
+  const entry = resolvedUris.get(track.hash);
+  if (!entry) return null;
   if (Date.now() - entry.at > RESOLVED_URI_TTL_MS) {
-    resolvedUris.delete(index);
+    resolvedUris.delete(track.hash);
     return null;
   }
   return entry.uri;
@@ -356,7 +372,7 @@ let playlistHashes: string[] = [];
  * 整队重建 —— 表现就是「卡片先跳到下一首、又跳到随机那首、然后不出声」。
  * 现在直接复用同一个解析结果，不再重复请求、也不再误判失败。
  */
-const resolvingIndexes = new Map<number, Promise<string | null>>();
+const resolvingIndexes = new Map<string, Promise<string | null>>();
 
 /**
  * 解析失败的记录：hash → { 次数, 最近时间 }。
@@ -393,37 +409,38 @@ function recordResolveFailure(hash: string): void {
 const PREFETCH_CONCURRENCY = 2;
 
 /** 解析某一首的直链并写回播放列表；返回直链或 null。 */
-async function resolveIndex(index: number): Promise<string | null> {
+async function resolveIndex(index: number, epoch: number, retry = false, issuedOnly = false): Promise<string | null> {
   const { queue } = playerStore.getState();
   const track = queue[index];
   if (!track || playlistHashes[index] !== track.hash) {
     return null;
   }
 
+  const active = resolvingIndexes.get(track.hash);
+  if (active) return active;
   const cached = getResolvedUri(index);
-  if (cached) {
+  if (cached && !retry) {
     return cached;
   }
   // 短时间内失败太多次：不再重试，直接当不可播（避免状态事件把请求打爆）
   if (hasFailedTooOften(track.hash)) {
     return null;
   }
-  const pending = resolvingIndexes.get(index);
-  if (pending) {
-    // 已经有人在解析这一首：等它的结果，而不是当成失败
-    return pending;
-  }
 
-  const task = (async (): Promise<string | null> => {
+  const generation = queueGeneration;
+  // 当前曲 = 用户意图解析（会取消更旧的当前曲解析）。预取只跟随，不取消别人。
+  const priority = playerStore.getState().index === index;
+  const stale = () => generation !== queueGeneration || epoch !== workEpoch || playlistHashes[index] !== track.hash ||
+    (issuedOnly && playerStore.getState().index !== index && !issuedTargets.has(index));
+  const task = Promise.resolve().then(async (): Promise<string | null> => {
     try {
       // 这首之前解析过（同一首歌换了下标）：直接用现成直链，省掉两次请求
-      const known = readCachedUri(track.hash);
-      const source = known ? { uri: known } : await resolveSongSource(track);
+      const known = !retry && readCachedUri(track.hash);
+      const source = known ? { uri: known } : await resolveSongSource(track, { priority, shouldAbort: stale });
       // 期间队列可能被替换
-      if (playlistHashes[index] !== track.hash) {
+      if (stale()) {
         return null;
       }
-      resolvedUris.set(index, { uri: source.uri, at: Date.now() });
       if (!known) {
         uriByHash.set(track.hash, { uri: source.uri, at: Date.now() });
         if (uriByHash.size > URI_BY_HASH_LIMIT) {
@@ -433,139 +450,91 @@ async function resolveIndex(index: number): Promise<string | null> {
           }
         }
       }
-      await PlayerManager.replaceItem(index, track, source.uri);
+      // 用本次要替换的下标，而不是 indexOf(hash)：队列里同一首歌可能出现两次（同 hash 两个条目），
+      // indexOf 永远命中第一项，第二项就会一直停在占位符、永远播不出来。
+      const resolvedIndex = index;
+      if (playlistHashes[resolvedIndex] !== track.hash || stale()) return null;
+      const updated = await PlayerManager.replaceItem(resolvedIndex, track, source.uri, epoch);
+      if (!updated || epoch !== workEpoch || generation !== queueGeneration || playlistHashes[resolvedIndex] !== track.hash) return null;
+      resolvedUris.set(track.hash, { uri: source.uri, at: Date.now() });
+      // 注意：不要在这里清掉「终止失败自动自愈」的冷却记录 —— 成功一次就清零会让
+      // 「出错 → 自愈成功 → 又出错 → 再自愈」无限循环（每次自愈都从头开始）。
       return source.uri;
     } catch (error) {
+      if (epoch !== workEpoch || generation !== queueGeneration) return null;
+      // 被取消不是失败：不计入失败次数、不写错误态（旧解析被新切歌取代是常态）。
+      if (error instanceof PlaybackUnavailableError && error.reason === 'aborted') return null;
+      if (error instanceof PlaybackUnavailableError && error.reason === 'vip' && playerStore.getState().track === track) {
+        vipBlockedHash = track.hash;
+        playerStore.setState({ error: '此曲需要 VIP 权益，请确认后重试' });
+        notifyVipBlocked();
+      }
       recordResolveFailure(track.hash);
       console.warn(`[player] 第 ${index} 首直链解析失败:`, error);
       return null;
     } finally {
-      resolvingIndexes.delete(index);
+      if (resolvingIndexes.get(track.hash) === task) resolvingIndexes.delete(track.hash);
     }
-  })();
+  });
 
-  resolvingIndexes.set(index, task);
+  resolvingIndexes.set(track.hash, task);
   return task;
 }
 
+// The host grants the active JS worker a timeline epoch and exact candidates.
+// An old resolution may finish after the host pauses; Kotlin rejects its epoch.
+let workEpoch = -1;
+/** 最近一次原生快照是否声明「原生拥有解析与模式调度」（路线 A）。 */
+let nativeOwnsWorkFlag = false;
+let handledFailure = '';
 /**
- * 只解析「马上会播到的那一两首」。
+ * 终止失败「自动自愈」的冷却（hash → 上次自动重试时间）。
  *
- * ## 为什么要改
- *
- * 早先是「当前 + 顺序后 8 首」一次性铺开：一次开播就有 9–10 首在解析，而每首还要
- * 先查特权档位、再按降级链取直链 —— 实测日志里一天下来大半请求是给「不会被播到」
- * 的歌发的。用户的话是「听哪首解析哪首」。
- *
- * ## 四种模式怎么取舍
- *
- * | 模式 | 下一首能不能预测 | 解析几首 |
- * |---|---|---|
- * | 单曲循环 | 就是自己 | **0**（当前那首本来就有直链） |
- * | 顺序播放 | 确定是 index+1 | **2**（下一首 + 再下一首，连按两次也不卡） |
- * | 列表循环 | index+1，末尾回 0 | **2**（同上，末尾那次靠原生报的 nextIndex） |
- * | 随机 | 乱序，但原生知道 | **1**（只解原生报上来的 nextIndex） |
- *
- * 撞上没解析的曲目也不会卡死：原生推进后 `applyNativeState` 会带着新下标回来，
- * 这里再补解析即可 —— 代价是多一个网络往返，换来的是请求量下降一个数量级。
+ * 旧实现用 Set、解析成功后立即清除。错误反复出现时会变成「terminal → JS 自愈成功 → 几秒后
+ * 又出错 → 再自愈…」的无限循环，每次自愈都 seek 回 0 —— 听起来就是越播越卡、反复从头开始。
+ * 现在同一首在冷却窗口内最多自动自愈一次；用户主动重试（loadTrackAt 重建 / playIndex retry）会清掉记录。
  */
-let lastPrefetchAt = 0;
-
-function prefetchAround(index: number, nativeNext?: number, nativePrevious?: number) {
-  const { queue, mode } = playerStore.getState();
-  const last = queue.length - 1;
-  if (last < 0) {
-    return;
+const TERMINAL_AUTO_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const terminalRetryAt = new Map<string, number>();
+/** 正在进行中的终止失败自愈（状态事件与回前台两条路径可能同时触发，必须先占位）。 */
+const terminalRetryPending = new Set<string>();
+let issuedTargets = new Set<number>();
+function applyWorkEpoch(state: NativePlayerState) {
+  issuedTargets = new Set(state.targets.map(({ index }) => index));
+  if (workEpoch !== state.epoch) {
+    workEpoch = state.epoch;
+    resolvingIndexes.clear();
   }
-
-  /*
-   * 节流：状态事件可能一秒来好几次，每次都触发一轮预取会把 JS 线程和接口占满。
-   * 250ms 内的重复调用直接丢掉 —— 预取本来就是「提前准备」，差这 250ms 没有意义。
-   */
-  const now = Date.now();
-  if (now - lastPrefetchAt < 250) {
-    return;
+}
+function serviceTargets(state: NativePlayerState) {
+  if (!state.jsOwnsWork) return;
+  // 路线 A：原生 refresh() 已接管预取调度（前台也跑），JS 不再并发抢着解析。
+  if (state.nativeOwnsWork) return;
+  for (const { index, hash } of state.targets) {
+    if (resolvingIndexes.size >= PREFETCH_CONCURRENCY) break;
+    if (playlistHashes[index] === hash && !hasFreshUri(index)) void resolveIndex(index, state.epoch, false, true);
   }
-  lastPrefetchAt = now;
-
-  const targets = new Set<number>();
-  const add = (k?: number) => {
-    if (typeof k === 'number' && k >= 0 && k <= last) {
-      targets.add(k);
-    }
-  };
-
-  // 当前曲目永远要解析（切歌时调用方已解析过，这里是兜底）
-  add(index);
-
-  /*
-   * 预取 **5 首**：当前 + 原生认定的下一首 + 顺序后续 3 首。
-   *
-   * 顺序模式下后 3 首就是真会播到的，连按下一首也不用等解析；
-   * 随机模式下多备的几首虽然不一定是原生 shuffle 的走向，
-   * 但它们按 hash 进缓存，之后被选中时依然是零等待。
-   * 并发仍然限制在 2，避免一次性把 JS 线程和接口占满（那会让切歌卡顿）。
-   * 单曲循环没有「下一首」，只备当前。
-   */
-  if (mode !== 'single') {
-    // 顺序模式：后 3 首就是真会播到的
-    for (let offset = 1; offset <= 3 && index + offset <= last; offset += 1) {
-      add(index + offset);
-    }
-    if (mode === 'shuffle' && queue.length > 1) {
-      /*
-       * 随机模式：下一首由洗牌袋决定，**是确定的**，直接按它预取。
-       * 这是随机模式也能「零等待切歌」的关键 —— 以前预取的是原生 shuffle 的
-       * nextIndex，而原生顺序会被 replaceItem 打乱，经常预取错目标。
-       */
-      // 预取袋里前 3 首：即使第 1 首解析失败，第 2/3 首也已在「已解析未播」池里，
-      // 「优先选已解析」的策略才能真的拿到现成地址
-      for (const peeked of peekShuffleBag(queue.length, index, 3)) {
-        if (peeked >= 0) {
-          add(peeked);
-        }
-      }
-    } else {
-      // 顺序/列表循环：原生认定的下一首最准，拿不到就 +1
-      add(typeof nativeNext === 'number' && nativeNext >= 0 ? nativeNext : index + 1);
-    }
-  }
-
-  let started = 0;
-  targets.forEach((k) => {
-    const track = queue[k];
-    if (!track || playlistHashes[k] !== track.hash || hasFreshUri(k)) {
-      return;
-    }
-    if (started >= PREFETCH_CONCURRENCY) {
-      return;
-    }
-    started += 1;
-    void resolveIndex(k);
-  });
 }
 
+let nativeOwnsProbe: Promise<boolean> | null = null;
 /**
- * 主动向原生要一次当前状态，按**原生认定的下一首**预解析。
- *
- * 为什么需要它：切到随机模式的那一刻，原生 shuffle 顺序刚建立，JS 手里的
- * `nextIndex` 还是旧的（或压根没有）。如果用户这时切后台，JS 被冻结，
- * 媒体卡片按下一首就会落到没有直链的占位条目上，一直卡到进程被唤醒（3–5 秒）。
- * 切模式后立刻拉一次状态、把真正会播的那首解析好，后台切歌才有东西可播。
+ * 路线 A：第一次切歌前可能还没收到过原生快照（nativeOwnsWorkFlag 尚未置位）。
+ * 用一次 getState 探测原生是否声明「原生拥有解析/模式调度」；失败/无声明时仍走旧 JS 路径。
  */
-async function prefetchNativeNext(reason: string): Promise<void> {
-  try {
-    const state = await PlayerManager.getState();
-    if (!state) {
-      return;
-    }
-    console.log(
-      `[play] ${reason}：原生下一首 #${(state.nextIndex ?? -1) + 1}，提前解析`
-    );
-    prefetchAround(state.index, state.nextIndex, state.previousIndex);
-  } catch {
-    // 拿不到状态就算了，不影响播放
+async function ensureNativeOwnsWorkKnown(): Promise<void> {
+  if (nativeOwnsWorkFlag) return;
+  if (!nativeOwnsProbe) {
+    nativeOwnsProbe = PlayerManager.getState()
+      .then((state) => {
+        if (state && state.nativeOwnsWork === true) nativeOwnsWorkFlag = true;
+        return nativeOwnsWorkFlag;
+      })
+      .catch(() => false)
+      .finally(() => {
+        nativeOwnsProbe = null;
+      });
   }
+  await nativeOwnsProbe;
 }
 
 AppState.addEventListener('change', (next) => {
@@ -582,9 +551,6 @@ AppState.addEventListener('change', (next) => {
   syncProgressPolling();
 
   if (!foreground) {
-    // 进后台前尽量把「原生下一首」解析好：之后 JS 会被冻结，
-    // 媒体卡片切歌就完全靠已替换好的条目，没预取到就会卡到进程被唤醒。
-    void prefetchNativeNext('进入后台');
     return;
   }
 
@@ -604,9 +570,14 @@ AppState.addEventListener('change', (next) => {
    * 播放器拽到 B，界面和卡片就对不上了。递增 loadSequence 让旧任务自行放弃。
    */
   loadSequence += 1;
-  if (advanceTimer) {
-    clearTimeout(advanceTimer);
-    advanceTimer = null;
+
+  // 通知「回前台」订阅方（如「播放全部」在后台被冻结/断网中断后的分页续补）。
+  for (const listener of [...appForegroundListeners]) {
+    try {
+      listener();
+    } catch (error) {
+      console.warn('[player] 回前台回调异常:', error);
+    }
   }
 
   void PlayerManager.getState()
@@ -615,9 +586,7 @@ AppState.addEventListener('change', (next) => {
         return;
       }
       applyNativeState(state);
-      if (state.playing && !playerStore.getState().playing) {
-        void PlayerManager.resume().catch(() => undefined);
-      }
+      void retryTerminalFailureOnce(state).catch(() => undefined);
     })
     .catch(() => undefined);
 });
@@ -658,6 +627,14 @@ function syncProgressPolling() {
 
 function applyNativeState(state: NativePlayerState) {
   bumpRate('applyNativeState');
+  if (state.epoch < workEpoch) return;
+  applyWorkEpoch(state);
+  nativeOwnsWorkFlag = state.nativeOwnsWork === true;
+  // 原生 playWhenReady 真正翻转（用户暂停 / 通知栏暂停 / 恢复 / 自动暂停）→ 同步播放意图。
+  if (lastNativePlayWhenReady !== null && lastNativePlayWhenReady !== state.playWhenReady) {
+    wantPlay = state.playWhenReady;
+  }
+  lastNativePlayWhenReady = state.playWhenReady;
   const current = playerStore.getState();
 
   // 系统侧切歌（通知栏/锁屏/车机/耳机）时，ExoPlayer 自己在列表里前进，
@@ -665,23 +642,12 @@ function applyNativeState(state: NativePlayerState) {
   //
   // 但**正在切换曲目/队列时必须禁止认领**：那时原生报的还是上一首的下标，
   // 认领会把 JS 侧曲目写歪（详见 loadTrackAt 里的说明）。
-  if (typeof state.index === 'number' && state.index >= 0 && state.mediaId != null) {
-    const mapped = playlistHashes[state.index] === state.mediaId;
-
-    if (mapped && state.index !== current.index) {
-      adoptNativeIndex(state.index);
-    } else if (!mapped) {
-      /*
-       * 兜底：整队重建（`playlistHashes` 被清空）期间，媒体卡片可以继续切歌，
-       * 但下标映射暂时是空的 —— 旧逻辑这时整段认领都被跳过，详细页就停在旧歌，
-       * 要等 1–2 秒重建完成才追上来（用户看到的「卡住一会儿再刷新」）。
-       * 这里直接按 mediaId（歌曲 hash）在当前队列里找下标，天然不受重建影响。
-       */
-      const byHash = current.queue.findIndex((item) => item.hash === state.mediaId);
-      if (byHash >= 0 && byHash !== current.index) {
-        adoptNativeIndex(byHash);
-      }
-    }
+  if (state.mediaId && playlistHashes[state.index] === state.mediaId &&
+      current.queue[state.index]?.hash === state.mediaId && state.index !== current.index) {
+    adoptNativeIndex(state.index);
+  }
+  if (state.mediaId && playlistHashes[state.index] === state.mediaId && state.mode && !modeWrites && current.mode !== state.mode) {
+    playerStore.setState({ mode: state.mode });
   }
 
   const latest = playerStore.getState();
@@ -693,58 +659,55 @@ function applyNativeState(state: NativePlayerState) {
   if (latest.playing !== state.playing || latest.buffering !== state.buffering) {
     playerStore.setState({ playing: state.playing, buffering: state.buffering });
   }
+  // 播放状态一变就同步进度轮询的启停：出错停播 / 等待音源时不再每 500ms 空打原生 getState。
+  syncProgressPolling();
 
+  if (state.pendingSource) {
+    // Waiting source has no loader. Join its resolver; never seek or claim a transport retry.
+    if (latest.error) playerStore.setState({ error: '' });
+    if (!state.playWhenReady) handledFailure = ''; // allow resume after an interrupted wait
+    const key = [state.epoch, state.failureId, state.index, state.mediaId].join(':');
+    if (!state.nativeOwnsWork && state.jsOwnsWork && state.playWhenReady && state.mediaId && playlistHashes[state.index] === state.mediaId && handledFailure !== key) {
+      handledFailure = key;
+      void recoverFromPlaybackError(state);
+    }
+    return;
+  }
   if (state.error) {
     if (state.error !== latest.error) {
       playerStore.setState({ error: state.error, loading: false, playing: false });
     }
-    recoverFromPlaybackError();
+    const key = state.epoch + ':' + state.failureId;
+    if (state.nativeOwnsWork) {
+      // 路线 A：瞬时的出错/等待由原生 refresh() 自己重试；只有「终止失败」才轮到 JS 的一次自愈
+      // （走完整 JS 解析链：能识别 VIP 并触发领取，也能兜底原生解析不到的曲）。
+      if (state.jsOwnsWork && state.terminal && state.mediaId && playlistHashes[state.index] === state.mediaId) {
+        void retryTerminalFailureOnce(state).catch(() => undefined);
+      }
+    } else if (state.jsOwnsWork && state.playWhenReady && state.mediaId && playlistHashes[state.index] === state.mediaId && handledFailure !== key) {
+      handledFailure = key;
+      void recoverFromPlaybackError(state);
+    }
     return;
   }
 
-  // 播放恢复正常 → 清错误并复位自愈标记
-  if (latest.error) {
+  // 播放恢复正常 → 清错误并复位自愈标记。
+  // 原生没有当前曲（如加载失败后 stop 清空旧时间线）时保留失败提示，别把错误吞掉。
+  if (latest.error && state.mediaId && (!latest.track || state.mediaId === latest.track.hash)) {
     playerStore.setState({ error: '' });
   }
-  if (state.playing) {
-    recoveryTrackHash = null;
-    failStreak = 0;
+
+  // 路线 A Phase 2：随机/完整性标志以原生为准（仅在无进行中切歌时同步，避免旧快照冲掉刚设的值）。
+  if (state.nativeOwnsWork && !latest.loading) {
+    if (typeof state.shuffleActive === 'boolean') shuffleActive = state.shuffleActive;
+    if (typeof state.queueComplete === 'boolean') queueComplete = state.queueComplete;
   }
 
   writeProgress(state);
   syncProgressPolling();
   // 照原生认定的下一首/上一首预解析（随机模式下这才是真正会播到的曲目）
-  prefetchAround(playerStore.getState().index, state.nextIndex, state.previousIndex);
+  serviceTargets(state);
 }
-
-/**
- * 播放中出错的自愈。
- *
- * 酷狗直链带时效（路径里那串时间戳），暂停久了或缓存过期后继续播就会失败。
- * 策略：**同一首首次失败先重新解析直链重试**（位置会回到 0，但比直接跳过体验好），
- * 再失败才跳下一首，并且用 failStreak 限流，避免整队列疯狂跳歌。
- */
-let recoveryTrackHash: string | null = null;
-
-/**
- * 错误恢复的熔断窗口。
- *
- * 真机抓到的卡死现场：`播放出错 → 重新解析 → 连续认领 → JS 自动切歌` 反复触发，
- * JS 线程（mqt_v_js）被打到 100% CPU 长达数分钟，界面完全无响应
- * （只有系统级的上划手势还能用）。
- *
- * 正常一首歌失败最多恢复一两次；10 秒内超过 8 次必定是死循环，直接停手并报错，
- * 让用户可以手动操作，而不是把整个 App 拖死。
- */
-const RECOVERY_WINDOW_MS = 10_000;
-const RECOVERY_MAX_IN_WINDOW = 8;
-let recoveryTimes: number[] = [];
-/** 熔断后的静默期：期间一律不重试。 */
-const BREAKER_COOLDOWN_MS = 30_000;
-let breakerUntil = 0;
-/** 每首曲目最近一次「重试」的时间：同一首 10 分钟内只重试一次。 */
-const RECOVERY_RETRY_WINDOW_MS = 10 * 60 * 1000;
-const recoveryFailures = new Map<string, number>();
 
 /**
  * 调用频率探针（临时诊断用）。
@@ -768,75 +731,93 @@ function bumpRate(name: string): void {
   rateCounters.set(name, record);
 }
 
-function recoverFromPlaybackError() {
-  bumpRate('recoverFromPlaybackError');
-  const { track, index, queue } = playerStore.getState();
-  if (!track) {
+// 旧 JS 路径：前台 pending/出错时的 JS 恢复（仅 nativeOwnsWork=false 的回退；Phase 1 后原生 refresh 常驻接管）。
+async function recoverFromPlaybackError(state: NativePlayerState) {
+  const { track, index } = playerStore.getState();
+  const generation = queueGeneration;
+  if (!track || (!state.pendingSource && !await PlayerManager.claimRetry(state))) return;
+  const stillCurrent = () => generation === queueGeneration && state.epoch === workEpoch &&
+    playerStore.getState().track === track && playerStore.getState().index === index;
+  if (!stillCurrent()) return;
+  resolvedUris.delete(track.hash);
+  uriByHash.delete(track.hash);
+  if (!await resolveIndex(index, state.epoch, true, true) && stillCurrent()) {
+    const message = vipBlockedHash === track.hash ? '此曲需要 VIP 权益，请确认后重试' : '无法获取音频，请检查网络或手动切歌';
+    await PlayerManager.finishFailure(state, message);
+  }
+}
+
+/**
+ * 后台失败后的回前台自愈。
+ *
+ * 锁屏/后台时原生只做「每首 10 分钟 1 次重试」，仍失败会 finishFailure 并暂停；
+ * 那时 JS 可能被冻结，收不到事件，也做不了前台策略（权益提示 / 领取后重试）。
+ * 回前台拿到原生状态后：若当前曲仍是「已终止的失败态」，自动重试一次（每首最多一次）：
+ * 成功就原地接着播；失败保持暂停并给出原因。不重建队列、不改动 playlistHashes。
+ */
+async function retryTerminalFailureOnce(state: NativePlayerState) {
+  if (!state.terminal || !state.error || state.playWhenReady || !state.mediaId) {
+    return;
+  }
+  const { track, index } = playerStore.getState();
+  if (!track || state.mediaId !== track.hash || state.index !== index || terminalRetryPending.has(track.hash)) {
+    return;
+  }
+  // 同一首在冷却窗口内只自动自愈一次。成功也不清零 —— 否则「出错→自愈成功→又出错」会无限循环
+  // （每次自愈都会把播放位置带回 0，听起来就是越播越卡、反复从头开始）。
+  if (Date.now() - (terminalRetryAt.get(track.hash) ?? 0) < TERMINAL_AUTO_RETRY_COOLDOWN_MS) {
     return;
   }
 
   /*
-   * 出错先重试**当前这一首一次**，仍失败才跳过。
-   *
-   * 原因：后台随机切歌时，新曲目偶尔会落到「占位地址」上被 ExoPlayer 判错，
-   * 其实解析一下就能播。之前的「出错直接跳过」会白丢这首，还要再切一次 ——
-   * 用户听到的就是「卡两秒、歌还换了」。
-   *
-   * 重试有严格限流：同一首 10 分钟只重试一次（`recoveryFailures`），且**绝不重建播放列表**，
-   * 因此不会重演之前那种「出错→重建→再出错」的死循环。
+   * 恢复位置：终端失败前播到哪，自愈成功后要接着播，而不是从头开始。
+   * 优先用原生终端快照的 positionMs（出错那一刻），其次用前台轮询到的进度（最多落后 500ms）。
+   * 太靠前（<1.5s）或已接近结尾就不折腾，直接从头 / 自然结束。
    */
-  const now = Date.now();
-  const retriedAt = recoveryFailures.get(track.hash) ?? 0;
-  const retriedRecently = now - retriedAt < 10 * 60 * 1000;
+  const snapshotPosition = Number.isFinite(state.positionMs) ? Math.max(0, Math.round(state.positionMs)) : 0;
+  const polledPosition = Math.max(0, Math.round(progressStore.getState().positionMs));
+  const durationMs = Math.max(progressStore.getState().durationMs || 0, state.durationMs || 0);
+  let resumeAt = Math.max(snapshotPosition, polledPosition);
+  // 只有 duration 看起来合理（比 resumeAt 大）才夹一下；列表给的 duration 偶尔偏小，不能因此把位置清零。
+  if (durationMs > 0 && resumeAt < durationMs) resumeAt = Math.min(resumeAt, Math.max(0, durationMs - 1000));
+  if (resumeAt < 1500) resumeAt = 0;
 
-  if (!retriedRecently && playlistHashes[index] === track.hash) {
-    recoveryFailures.set(track.hash, now);
-    console.warn(`[player] 播放出错，重试当前曲目一次: ${track.title}`);
-    resolvedUris.delete(index);
-    void resolveIndex(index).then((uri) => {
-      if (uri) {
-        void PlayerManager.seekToIndex(index, true);
-        return;
+  // 同一首的终止失败可能同时由「状态事件」与「回前台」触发：先占位，确保只跑一次
+  // （两份并发重试会各自解析/seek，浪费请求，还可能让 seek 抢跑）。
+  terminalRetryPending.add(track.hash);
+  try {
+    // 等原生 owner(true) 提交新 epoch（replaceItem 只接受 foreground 下的当前 epoch）。
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    const current = await PlayerManager.getState();
+    if (!current || !current.jsOwnsWork || current.mediaId !== track.hash || current.index !== index) {
+      return;
+    }
+    terminalRetryAt.set(track.hash, Date.now());
+    resolvedUris.delete(track.hash);
+    uriByHash.delete(track.hash);
+    resolveFailures.delete(track.hash);
+    const uri = await resolveIndex(index, current.epoch, true, true);
+    if (!uri) {
+      if (workEpoch === current.epoch && playerStore.getState().track?.hash === track.hash) {
+        const message = vipBlockedHash === track.hash ? '此曲需要 VIP 权益，请确认后重试' : '无法获取音频，请检查网络或手动切歌';
+        playerStore.setState({ loading: false, playing: false, error: message });
       }
-      // 解析不出来：确实不可播，走下面的跳过逻辑
-      console.warn(`[player] 重试仍失败，跳过: ${track.title}`);
-      skipAfterError();
-    });
-    return;
+      return;
+    }
+    wantPlay = true;
+    if (resumeAt > 0) {
+      // 先跳回出错前的位置再恢复播放；seekToIndex(index, true) 会 seekToDefaultPosition → 0。
+      await PlayerManager.seekToIndex(index, false);
+      await PlayerManager.seekToMs(resumeAt);
+      await PlayerManager.resume();
+    } else {
+      await PlayerManager.seekToIndex(index, true);
+    }
+    adoptNativeIndex(index);
+    if (resumeAt > 0) progressStore.setState({ positionMs: resumeAt });
+  } finally {
+    terminalRetryPending.delete(track.hash);
   }
-
-  console.warn(`[player] 播放出错，直接跳过: ${track.title}`);
-  skipAfterError();
-}
-
-/** 出错后的跳过流程（与限流/上限判断放在一起，避免和重试分支重复代码）。 */
-function skipAfterError() {
-  const { queue } = playerStore.getState();
-  recoveryTrackHash = null;
-
-  if (queue.length <= 1) {
-    playerStore.setState({
-      loading: false,
-      playing: false,
-      buffering: false,
-      error: '这首歌无法播放',
-    });
-    return;
-  }
-
-  failStreak += 1;
-  if (failStreak >= Math.min(queue.length, 6)) {
-    console.warn('[player] 连续多首播放失败，停止自动跳过');
-    return;
-  }
-
-  if (advanceTimer) {
-    clearTimeout(advanceTimer);
-  }
-  advanceTimer = setTimeout(() => {
-    advanceTimer = null;
-    void skip(1, true);
-  }, 400);
 }
 
 /**
@@ -864,176 +845,18 @@ export function retryVipBlockedTrack(): boolean {
 
   // 必须清掉自愈标记：否则会命中上面「同一首二次失败」那条分支，
   // 用户刚领到 VIP，等来的却是自己的歌被跳过
-  recoveryTrackHash = null;
-  console.log(`[player] VIP 已到账，重新解析当前曲目: ${track.title}`);
-  recoverFromPlaybackError();
+  const currentTrack = playerStore.getState().track;
+    if (currentTrack) resolvedUris.delete(currentTrack.hash);
+  uriByHash.delete(track.hash);
+  resolveFailures.delete(track.hash);
+  void loadTrackAt(playerStore.getState().index, true);
   return true;
 }
 
-/**
- * 通知栏/锁屏/耳机的切歌命令。
- *
- * **不要在这里自己 skip**：真机日志显示，媒体卡片按下「下一首」后原生会话已经把
- * `currentMediaItemIndex` 推进了（一次命令能看到 5 个不同的原生下标），我们再随机
- * `skip()` 一次就是两次决策叠加 —— 用户看到的就是「先到某首、不播、再跳到另一首」。
- *
- * 现在的做法：跟随原生的推进（`applyNativeState` → `adoptNativeIndex` 会补解析并播放）；
- * 但如果原生其实没动（命令被会话吞掉），500ms 后兜底由 JS 切歌。
- */
-function handleNativeCommand(command: 'next' | 'previous') {
-  /*
-   * 随机顺序现在由 JS 的洗牌袋决定，原生**不再自己推进**，所以这里直接切歌，
-   * 不再有「等 500ms 看原生有没有动」的窗口 —— 那 1.2 秒正是后台按键卡顿的来源。
-   * 下一首在袋里是确定的，直链也已提前预取，切过去即可播。
-   */
-  console.log(`[play] 原生切歌命令（${command}），由 JS 选下一首`);
-  void skip(command === 'next' ? 1 : -1);
-}
-
 function ensureNativeSubscriptions() {
-  if (nativeSubscriptions.length || !PlayerManager.isAvailable()) {
-    return;
+  if (!nativeSubscriptions.length && PlayerManager.isAvailable()) {
+    nativeSubscriptions = [onNativeState(applyNativeState)];
   }
-  // 重新订阅意味着可能是新的原生会话（服务重建/热重载），之前记住的模式不再可信
-  appliedPlaybackMode = null;
-  nativeSubscriptions = [
-    onNativeState(applyNativeState),
-    onNativeCommand(handleNativeCommand),
-  ];
-}
-
-/**
- * 随机播放的「洗牌袋」：一轮内不重复。
- *
- * 规则（用户指定）：把整张列表打乱，播过一首就从袋里移除；袋空了再重洗一轮
- * （重洗时排除当前这首，避免「刚播完又立刻播同一首」）。
- * 袋里存的是队列下标；队列增删（后台补齐）时会自动补齐新下标。
- */
-let shuffleBag: number[] = [];
-let shuffleBagLength = 0;
-
-/** 随机模式下「已播顺序」：上一首沿它回退，而不是按列表顺序。 */
-let shuffleHistory: number[] = [];
-/** 当前曲目在 shuffleHistory 中的位置。 */
-let shuffleCursor = -1;
-
-/** 重置随机历史（换队列 / 重新进入随机模式 / 手动点歌时调用）。 */
-function resetShuffleHistory(currentIndex: number): void {
-  shuffleHistory = currentIndex >= 0 ? [currentIndex] : [];
-  shuffleCursor = shuffleHistory.length - 1;
-}
-
-function reshuffle(queueLength: number, currentIndex: number): void {
-  const candidates: number[] = [];
-  for (let i = 0; i < queueLength; i += 1) {
-    if (i !== currentIndex) {
-      candidates.push(i);
-    }
-  }
-  // Fisher-Yates
-  for (let i = candidates.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
-  }
-  shuffleBag = candidates;
-  shuffleBagLength = queueLength;
-}
-
-/**
- * 保证袋子与当前队列长度一致。
- *
- * - 队列**变长**（后台补齐歌单剩余曲目）：新下标单独打乱后**追加到袋尾**，
- *   已有的随机顺序保持不变 —— 这就是「一次洗牌、顺序锁定」；
- * - 队列**变短/换成别的列表**：整体重洗。
- */
-function ensureShuffleBag(queueLength: number, currentIndex: number): void {
-  if (shuffleBagLength > queueLength) {
-    reshuffle(queueLength, currentIndex);
-    return;
-  }
-  if (shuffleBagLength === queueLength) {
-    return;
-  }
-
-  const extra: number[] = [];
-  for (let i = shuffleBagLength; i < queueLength; i += 1) {
-    if (i !== currentIndex) {
-      extra.push(i);
-    }
-  }
-  for (let i = extra.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [extra[i], extra[j]] = [extra[j], extra[i]];
-  }
-  shuffleBag.push(...extra);
-  shuffleBagLength = queueLength;
-}
-
-/**
- * 传统伪随机：**进入随机时一次洗牌，顺序锁定**。
- *
- * 已播过的按下标移除，一轮内不重复；袋空后重新洗牌（排除当前这首）。
- * 不再「优先挑已解析的歌」—— 那会让顺序随解析状态变化，
- * 出现「前面像有序、后面又乱跳」的观感。想快就靠**预取**解决，而不是改顺序。
- */
-function takeFromShuffleBag(queueLength: number, currentIndex: number): number {
-  ensureShuffleBag(queueLength, currentIndex);
-  if (!shuffleBag.length) {
-    reshuffle(queueLength, currentIndex);
-  }
-  return shuffleBag.shift() ?? (currentIndex + 1) % queueLength;
-}
-
-/** 预测袋里的前 n 首（不消耗袋子），供预取使用。 */
-function peekShuffleBag(queueLength: number, currentIndex: number, count = 1): number[] {
-  ensureShuffleBag(queueLength, currentIndex);
-  if (!shuffleBag.length) {
-    reshuffle(queueLength, currentIndex);
-  }
-  return shuffleBag.slice(0, count);
-}
-
-function pickNextIndex(step: 1 | -1, auto: boolean): number {
-  const { queue, index, mode } = playerStore.getState();
-  if (!queue.length) {
-    return -1;
-  }
-
-  if (mode === 'shuffle' && queue.length > 1) {
-    /*
-     * 随机模式的两个方向语义不同（用户指定）：
-     * - **下一首**：继续沿洗牌序列往下走（一轮内不重复）；
-     * - **上一首**：沿「已播历史」回退 —— 刚才听过什么就倒着回去什么，
-     *   而不是按列表顺序往前一首（那样会跳到完全没播过的歌）。
-     *
-     * 用一个 history + cursor 模拟：next 到头才从洗牌袋取新歌；
-     * 回退过之后按 next 会沿历史前进，不会重新洗牌。
-     */
-    if (step === -1) {
-      if (shuffleCursor > 0) {
-        shuffleCursor -= 1;
-        return shuffleHistory[shuffleCursor];
-      }
-      // 已经是本次随机的第一首：停在当前，不跳
-      return index;
-    }
-
-    if (shuffleCursor >= 0 && shuffleCursor < shuffleHistory.length - 1) {
-      shuffleCursor += 1;
-      return shuffleHistory[shuffleCursor];
-    }
-
-    const picked = takeFromShuffleBag(queue.length, index);
-    if (shuffleCursor >= 0) {
-      // 丢弃 cursor 之后被「回退」作废的历史，再追加新歌
-      shuffleHistory = shuffleHistory.slice(0, shuffleCursor + 1);
-    }
-    shuffleHistory.push(picked);
-    shuffleCursor = shuffleHistory.length - 1;
-    return picked;
-  }
-
-  return (index + step + queue.length) % queue.length;
 }
 
 /**
@@ -1041,18 +864,7 @@ function pickNextIndex(step: 1 | -1, auto: boolean): number {
  * 与 [loadTrackAt] 的区别：**不重建播放列表**，因为 ExoPlayer 已经自己切过去了，
  * 重建会导致当前曲目重新加载。这里只同步 JS 侧状态并继续预解析。
  */
-/** 最近一次认领的 (index,mediaId) 指纹：同一次切换被重复回调时只处理一次。 */
-let lastAdoptFingerprint = '';
-let lastAdoptAt = 0;
-
 function adoptNativeIndex(index: number) {
-  const fingerprint = String(index);
-  const now = Date.now();
-  if (fingerprint === lastAdoptFingerprint && now - lastAdoptAt < 300) {
-    return;
-  }
-  lastAdoptFingerprint = fingerprint;
-  lastAdoptAt = now;
   const { queue } = playerStore.getState();
   const track = queue[index];
   if (!track) {
@@ -1081,32 +893,8 @@ function adoptNativeIndex(index: number) {
     }（原生推进）`
   );
 
-  /*
-   * 兜底：原生自己推进到的这一首如果还没解析（预解析只备了后面一两首，跨越「换页」或
-   * 连按两次下一首时可能撞上），立刻补解析并原地跳过去。
-   *
-   * 不补的话，ExoPlayer 会拿占位符去加载 → 报错 → 走 recoverFromPlaybackError 的
-   * 「重新解析当前曲目」分支，中间要多绕一到两个往返，表现就是「卡一下」。
-   */
-  if (!hasFreshUri(index)) {
-    /*
-     * 原生推进到一首还没有直链的歌 —— 后台（JS 被冻结）时这里无法及时解析，
-     * ExoPlayer 会先报错，用户看到的就是「媒体卡片切歌卡住，进软件才恢复」。
-     * 记一行日志，便于统计到底有多少次是「没预取到」造成的。
-     */
-    console.warn(
-      `[play] 原生推进到未解析曲目 #${index + 1} ${track.title}（预取未命中）`
-    );
-    void resolveIndex(index).then((uri) => {
-      if (uri && playerStore.getState().index === index) {
-        /*
-         * 只「补地址」，不改播放状态：用户在媒体卡片暂停后进 App 时，
-         * 这里如果无条件 seek+play 就会自己响起来。传当前 playing 保持一致。
-         */
-        void PlayerManager.seekToIndex(index, playerStore.getState().playing);
-      }
-    });
-  }
+  // Address preparation must never seek back to this item or override a later pause.
+  // Resolution is scheduled only by the native timeline snapshot.
 
   void loadLyricLines(track)
     .then((lines) => {
@@ -1124,19 +912,27 @@ function adoptNativeIndex(index: number) {
       }
     });
 
-  prefetchAround(index);
 }
 
-async function loadTrackAt(index: number) {
+async function loadTrackAt(index: number, explicitRetry = false, autoPlay?: boolean, newQueue = false) {
   const { queue } = playerStore.getState();
   const track = queue[index];
   if (!track) {
     return;
   }
 
-  if (advanceTimer) {
-    clearTimeout(advanceTimer);
-    advanceTimer = null;
+  /*
+   * 记录本次加载的播放意图：
+   * - 显式 autoPlay（点歌 / 播全部 / 下一首兜底）→ 用户要播放；
+   * - explicitRetry（重试当前曲）→ 要播放；
+   * - 未指定（队列内跳转 / 删除当前项）→ 沿用当前意图（暂停中就保持暂停）。
+   * 解析期间用户若暂停（JS pause/toggle 或原生通知栏/锁屏暂停），wantPlay 会被置 false，
+   * 最终 setPlaylist / seekToIndex 就不会把新曲自动播出来。
+   */
+  if (autoPlay !== undefined) {
+    wantPlay = autoPlay;
+  } else if (explicitRetry) {
+    wantPlay = true;
   }
 
   const sequence = ++loadSequence;
@@ -1163,28 +959,45 @@ async function loadTrackAt(index: number) {
       lyricsStatus: 'idle',
     });
 
-    const uri = getResolvedUri(index) ?? (await resolveIndex(index));
-    if (sequence !== loadSequence) {
-      return;
-    }
-    if (uri) {
-      // 同上：保持当前暂停/播放状态，不因为「换了地址」就自己开播
-      const shouldPlay = playerStore.getState().playing;
-      await PlayerManager.seekToIndex(index, shouldPlay);
-      adoptNativeIndex(index);
-      prefetchAround(index);
-      return;
+    const state = await PlayerManager.getState();
+    if (sequence !== loadSequence) return;
+    if (!state || !state.jsOwnsWork) { playerStore.setState({ loading: false }); return; }
+    applyWorkEpoch(state);
+
+    if (nativeOwnsWorkFlag) {
+      // 原生 resolver 读的是它自己的 session/音质镜像（playIndex 不经过 resolveSongSource）：
+      // 先同步，否则 VIP 领取 / 换号 / 改音质后的第一次跳转可能还在用旧凭据解析。
+      await syncNativeResolver(getCurrentAudioQuality());
+      if (sequence !== loadSequence) return;
+      // 路线 A Phase 3：原地跳转/重试交给原生一步完成（有新鲜直链→直接 seek；否则原生解析→
+      // installAddress→seek→按意图播放）。原生解析失败才回落重建流程（完整 JS 兜底链 + VIP 归因）。
+      const result = await PlayerManager.playIndex(index, wantPlay, explicitRetry);
+      if (sequence !== loadSequence) return;
+      if (result?.ok) {
+        adoptNativeIndex(index);
+        return;
+      }
+      // 被更新的意图/队列变化取代：不再继续重建（否则会把用户后点的歌拽回去）。
+      if (result?.reason === 'aborted' || result?.reason === 'stale') {
+        playerStore.setState({ loading: false });
+        return;
+      }
+    } else {
+      const uri = explicitRetry ? await resolveIndex(index, state.epoch, true) : getResolvedUri(index) ?? (await resolveIndex(index, state.epoch));
+      if (sequence !== loadSequence) {
+        return;
+      }
+      if (uri) {
+        // wantPlay 反映用户此刻的意图：解析期间暂停了就保持暂停；暂停中点歌/重试则正常起播。
+        const shouldPlay = wantPlay;
+        await PlayerManager.seekToIndex(index, shouldPlay);
+        adoptNativeIndex(index);
+
+        return;
+      }
     }
     // 解析失败：继续走下面原来的重建流程（换新身份重试）
   }
-
-  /*
-   * 走到这里说明队列/曲目已经变了（`queueUnchanged` 不成立），
-   * 除了清空下标映射，也必须清掉「下标→直链」与洗牌袋 ——
-   * 否则新队列里同下标的歌会沿用旧直链/旧随机池，播出来是别的列表的歌。
-   */
-  shuffleBag = [];
-  shuffleBagLength = 0;
 
   // 队列/曲目正在切换：先作废旧的原生下标映射。
   //
@@ -1207,7 +1020,51 @@ async function loadTrackAt(index: number) {
   progressStore.setState({ positionMs: 0, durationMs: track.durationMs ?? 0 });
 
   try {
-    const source = await resolveSongSource(track);
+    if (!nativeOwnsWorkFlag) {
+      await ensureNativeOwnsWorkKnown();
+      if (sequence !== loadSequence) return;
+    }
+
+    if (nativeOwnsWorkFlag) {
+      /*
+       * 路线 A Phase 3b：整条队列（连当前曲）都以占位下发，由原生 refresh() 以 priority 解析
+       * 当前曲并安装；JS 不再预解析当前曲、也不再等解析结果才 setPlaylist。
+       * 解析失败 → 原生 terminal → JS 的一次性自愈（retryTerminalFailureOnce：完整 JS 兜底链 +
+       * VIP 归因/领取）。terminalRetryAt 清掉，保证这次加载失败后还有一次 JS 自愈机会。
+       */
+      ensureNativeSubscriptions();
+      // 用户主动重新加载这首（点歌 / 重试 / 换队列）→ 清掉自动自愈的冷却，允许这次失败后再自愈一次。
+      terminalRetryAt.delete(track.hash);
+      // 原生 resolver 用 session/音质；原生路径不再经过 resolveSongSource，这里必须显式同步。
+      await syncNativeResolver(getCurrentAudioQuality());
+      if (sequence !== loadSequence) return;
+
+      playlistHashes = queue.map((item) => item.hash);
+      resolvedUris.clear();
+      resolvingIndexes.clear();
+      const pendingItems: NativeQueueItem[] = queue.map((item) =>
+        buildQueueItem(item, (item.source === 'local' && item.localUri) || pendingUri(item.hash))
+      );
+      await applyPlaybackMode(playerStore.getState().mode);
+      if (sequence !== loadSequence) return;
+      await PlayerManager.setPlaylist(pendingItems, index, wantPlay, queueComplete, newQueue);
+      if (sequence !== loadSequence) return;
+
+      vipBlockedHash = null;
+      playerStore.setState({ loading: false });
+      console.log(
+        `[play] ▶ #${index + 1}/${queue.length} ${track.title} - ${track.artist ?? ''} · ${
+          playerStore.getState().mode
+        }（原生解析中）`
+      );
+      return;
+    }
+
+    // ---- 旧 JS 路径（nativeOwnsWork=false 回退）：JS 先解析当前曲，再带真链 setPlaylist ----
+    const source = await resolveSongSource(track, {
+      priority: true,
+      shouldAbort: () => sequence !== loadSequence,
+    });
     if (sequence !== loadSequence) {
       return;
     }
@@ -1219,21 +1076,21 @@ async function loadTrackAt(index: number) {
     playlistHashes = queue.map((item) => item.hash);
     resolvedUris.clear();
     resolvingIndexes.clear();
-    resolvedUris.set(index, { uri: source.uri, at: Date.now() });
+    resolvedUris.set(track.hash, { uri: source.uri, at: Date.now() });
 
     const items: NativeQueueItem[] = queue.map((item, k) =>
-      buildQueueItem(item, k === index ? source.uri : pendingUri(item.hash))
+      buildQueueItem(item, k === index ? source.uri : (item.source === 'local' && item.localUri || pendingUri(item.hash)))
     );
 
-    await PlayerManager.setPlaylist(items, index);
-    // 有了原生播放列表，曲目由 ExoPlayer 推进 → 循环/随机必须同步给原生
     await applyPlaybackMode(playerStore.getState().mode);
+    if (sequence !== loadSequence) return;
+    // 解析/建列表期间用户可能已按暂停：按最新意图决定是否自动起播。
+    await PlayerManager.setPlaylist(items, index, wantPlay, queueComplete, newQueue);
+    if (sequence !== loadSequence) return;
 
-    failStreak = 0;
-    hardFailStreak = 0;
     // 当前曲目真的播出来了 → 之前那条「缺 VIP」的记录已经过期作废
     vipBlockedHash = null;
-    playerStore.setState({ loading: false, playing: true, buffering: false });
+    playerStore.setState({ loading: false });
     // 播放记录：排查「到底播到了哪一首 / 播放到第几页停了」时直接看这一行
     console.log(
       `[play] ▶ #${index + 1}/${queue.length} ${track.title} - ${track.artist ?? ''} · ${
@@ -1244,22 +1101,32 @@ async function loadTrackAt(index: number) {
       progressStore.setState({ durationMs: source.durationMs });
     }
 
-    // 提前解析：先按顺序铺开，随后原生状态事件会带着真实「下一首」下标过来，
-    // applyNativeState 里再按它精确补齐（随机模式靠这一步）
-    prefetchAround(index);
   } catch (error) {
     if (sequence !== loadSequence) {
       return;
     }
+    // 被新的切歌/队列替换取消：不是失败，静默退出，不写错误态。
+    if (error instanceof PlaybackUnavailableError && error.reason === 'aborted') {
+      playerStore.setState({ loading: false });
+      return;
+    }
 
-    failStreak += 1;
+    /*
+     * 重建队列失败时，原生可能还在播「上一首 / 旧队列」：此时 JS 已切到新曲目标、
+     * playlistHashes 已清空，旧曲的状态事件会被 mediaId 校验全部丢弃 —— 不处理的话
+     * 声音还在放旧曲、界面却停在「新曲失败并暂停」，而且按播放/暂停只会重试新曲，停不掉旧曲。
+     * 这里直接停掉原生会话（清空旧时间线/通知），让「失败并暂停」与真实状态一致；
+     * 之后重试 / 上下一首会走重建流程恢复。不用 pause：暂停会留下旧队列，按播放又会响旧曲。
+     */
+    await PlayerManager.stop();
+    playlistHashes = [];
+    resolvedUris.clear();
+    resolvingIndexes.clear();
+    wantPlay = false;
+
     // 只有「缺 VIP」这一类值得记下来：领到 VIP 后重新解析它就可能成功。
     // 无版权/本地文件缺失就算领了 VIP 也一样放不了，记下来只会换来一次无意义的请求。
     const blockedByVip = error instanceof PlaybackUnavailableError && error.reason === 'vip';
-    const hardFailure =
-      error instanceof PlaybackUnavailableError &&
-      (error.reason === 'copyright' || error.reason === 'local-missing');
-    hardFailStreak = hardFailure ? hardFailStreak + 1 : 0;
     const reasonText = failureReasonText(error);
     vipBlockedHash = blockedByVip ? track.hash : null;
 
@@ -1268,36 +1135,16 @@ async function loadTrackAt(index: number) {
       playing: false,
       buffering: false,
       lyricsStatus: 'empty',
-      error: error instanceof Error ? error.message : '播放失败，请稍后重试',
+      error: `${reasonText}，请重试或手动切歌`,
     });
+    syncProgressPolling();
 
     if (blockedByVip) {
       // 放在 setState 之后：订阅方（VIP 补领）此刻读到的错误状态与 UI 一致
       notifyVipBlocked();
     }
 
-    const { queue: currentQueue } = playerStore.getState();
-    const maxStreak = Math.min(currentQueue.length, 6);
-    /*
-     * 无版权 / 本地缺失属于「重试也不会好」的失败：跳过上限放宽到 20 首，
-     * 免得被前面几首网络失败顶满 failStreak 后，后面这类歌一直卡住不跳。
-     */
-    const limit = hardFailure ? Math.min(currentQueue.length, 20) : maxStreak;
-    const streak = hardFailure ? hardFailStreak : failStreak;
-    if (currentQueue.length > 1 && streak < limit) {
-      // 日志里写清原因：用户反馈「歌放不了」时，一眼能区分是无版权还是网络
-      console.warn(`[play] ⏭ 无法播放（${reasonText}），自动跳过：${track.title} - ${track.artist}`);
-      // 无版权/本地缺失不重试，尽快跳过；网络类留 1.4 秒给用户看清提示
-      const delay = hardFailure ? 500 : 1400;
-      advanceTimer = setTimeout(() => {
-        advanceTimer = null;
-        void skip(1, true);
-      }, delay);
-    } else {
-      console.warn(
-        `[play] ✕ 无法播放（${reasonText}）：${track.title} - ${track.artist}，已停止自动跳过`
-      );
-    }
+    console.warn(`[play] ${reasonText}，保持当前曲目:`, error);
   }
 }
 
@@ -1319,175 +1166,17 @@ async function loadLyricsFor(track: PlayerTrack, sequence: number) {
   }
 }
 
-/**
- * 切歌。
- *
- * 有了原生播放列表后，切歌可以交给 ExoPlayer（会遵循循环/随机设置），
- * 但必须**先把目标曲目的直链解析好**，否则原生会撞上占位符而失败。
- * 所以：按 JS 队列算出目标下标 → 解析直链 → replaceItem → 再让原生跳过去。
- * 解析不到时回退到「重建播放列表」的路径（那里有错误提示与自动跳过）。
- */
-/**
- * 切歌串行化：同时只跑一次 skip，期间新来的请求只记下「最后一次方向」。
- *
- * 以前连按下一首会并发起 N 路「解析 → replaceItem → seek」，每路都会触发
- * 原生状态事件、又反过来驱动认领/预取 —— 快速切换时 JS 线程被这些来回打断占满，
- * 表现就是「全面屏返回手势失效、按钮点不动」（其它逻辑并没有崩，只是没机会跑）。
- */
-let skipActive = false;
-let skipQueued: 1 | -1 | null = null;
-
-async function skip(step: 1 | -1, auto = false): Promise<void> {
-  bumpRate('skip');
-  if (skipActive) {
-    // 连按只保留最后一次的方向，中间那些丢掉——它们本来也会被覆盖
-    skipQueued = step;
+/** A relative command is executed once by Media3, against its live timeline. */
+async function skip(step: 1 | -1): Promise<void> {
+  const { queue, index } = playerStore.getState();
+  if (!queue.length) return;
+  if (!playlistHashes.length) {
+    // No native timeline yet: recover a failed first URL before installing the queue.
+    // 用户按了上/下一首 = 播放意图：恢复成功后应直接出声。
+    await loadTrackAt((index + step + queue.length) % queue.length, false, true);
     return;
   }
-
-  /*
-   * 「上一首」的行业惯例：已经播了 3 秒以上，先回到本曲开头，而不是直接切上一首。
-   * 用户按上一首绝大多数时候是想重听开头，直接切走反而丢上下文。
-   * 只有用户主动按（!auto）才这样，失败跳转之类的自动回退保持原样。
-   */
-  if (step === -1 && !auto && progressStore.getState().positionMs > 3000) {
-    console.log('[play] ⏮ 已播放超过 3 秒，回到本曲开头');
-    void PlayerManager.seekToMs(0);
-    return;
-  }
-
-  skipActive = true;
-  try {
-    await doSkip(step, auto);
-  } finally {
-    skipActive = false;
-    const pending = skipQueued;
-    skipQueued = null;
-    if (pending !== null) {
-      void skip(pending, true);
-    }
-  }
-}
-
-async function doSkip(step: 1 | -1, auto = false, depth = 0) {
-  const { queue } = playerStore.getState();
-  if (queue.length === 0) {
-    return;
-  }
-
-  /*
-   * 快速连按下一首：每次 skip 都自增令牌，解析回来时如果已经被更晚的一次接管，
-   * 就直接放弃这次 seek。否则几路解析回来会互相把播放器往回拽，
-   * 表现就是「连按几下之后卡住好几秒才恢复」。
-   */
-  const skipToken = ++skipSeq;
-
-  // 队列只有一首：交给原生 repeat 处理
-  if (queue.length === 1) {
-    await PlayerManager.seekToMs(0);
-    if (step === 1) {
-      await PlayerManager.resume();
-    }
-    return;
-  }
-
-  const targetIndex = pickNextIndex(step, auto);
-  if (targetIndex < 0) {
-    return;
-  }
-
-  let uri = getResolvedUri(targetIndex);
-  if (!uri) {
-    await resolveIndex(targetIndex);
-    uri = getResolvedUri(targetIndex);
-  }
-
-  if (!uri) {
-    /*
-     * 目标曲目拿不到直链（无版权等）。
-     *
-     * 这里**不重建播放列表**：`loadTrackAt` 会清空并重新 setPlaylist，
-     * 原生会话会把整批条目重新发布一遍 —— 媒体卡片/通知栏就会短暂显示别的歌
-     * （用户反馈的「先跳一下再跳回来」）。直接继续往后找能播的，
-     * 连跳 5 首都失败才退回重建兜底。
-     */
-    if (depth >= 5) {
-      await loadTrackAt(targetIndex);
-      return;
-    }
-    console.warn(`[player] 第 ${targetIndex} 首没有可用直链，继续跳过`);
-    await doSkip(step, true, depth + 1);
-    return;
-  }
-
-  if (skipToken !== skipSeq) {
-    console.log('[play] 切歌已被更晚的操作接管，放弃本次 seek');
-    return;
-  }
-
-  // JS 主动切歌要和自己"跟原生推进"区分开：两者都会进 adoptNativeIndex，
-  // 日志里看起来一模一样，排查「随机模式先跳一下」时分不清是谁动的。
-  console.log(
-    `[play] ⏭ JS 切歌 → #${targetIndex + 1} ${queue[targetIndex]?.title ?? ''} · ${
-      playerStore.getState().mode
-    }（${auto ? '自动' : '手动'}）`
-  );
-  await PlayerManager.seekToIndex(targetIndex);
-  adoptNativeIndex(targetIndex);
-  prefetchAround(targetIndex);
-
-  /*
-   * 切歌看门狗：通知栏/锁屏切歌时，原生会话可能自己先动了一下（随机模式下尤其明显），
-   * 我们再 seek 到目标下标后，偶尔会落在一条还没换成真实直链的占位条目上 ——
-   * 表现为「卡片、歌名都换了，但一直不出声，也没有报错」。
-   *
-   * 2.5 秒后如果当前曲目还是它、却既没在播也没在缓冲、也没有错误，就重建这一首再播。
-   * 每首歌只补救一次，避免死循环；用户手动暂停不会被误判（pause 后 playing 为 false，
-   * 但这里同时要求 loading/buffering 都为 false 且无错误，才判定为「卡住」）。
-   */
-  const expectedHash = queue[targetIndex]?.hash;
-  /** 切歌时是否在播：暂停状态下切歌不该被看门狗「救」成自动播放。 */
-  const expectedPlaying = playerStore.getState().playing;
-  setTimeout(() => {
-    const state = playerStore.getState();
-    if (
-      expectedPlaying &&
-      expectedHash &&
-      state.track?.hash === expectedHash &&
-      !state.playing &&
-      !state.buffering &&
-      !state.loading &&
-      !state.error &&
-      lastSkipWatchdogHash !== expectedHash
-    ) {
-      lastSkipWatchdogHash = expectedHash;
-      /*
-       * 只「重新 seek + 开播」，**不要 loadTrackAt**。
-       *
-       * loadTrackAt 会 setPlaylist 整队重建，媒体卡片会在这一刻再刷新一次封面 ——
-       * 这正是「有些歌黑两下」的来源：第一下是占位→直链的 replaceItem，
-       * 第二下就是看门狗触发的整队重建。条目地址早就换好了，seek 一下就能放。
-       */
-      console.warn('[play] ⚠ 切歌后未开始播放，重新 seek 当前曲目');
-      /*
-       * 必须**以原生为准**再 seek：JS 的 index 可能已经过期（后台冻结期间媒体卡片
-       * 切过歌）。直接按 JS 下标 seek 会把正在播的那首换成另一首 —— 用户看到的就是
-       * 「媒体卡片播 A，进软件却播 B」。原生下标和 JS 不一致时，先认领再决定。
-       */
-      void PlayerManager.getState()
-        .then((native) => {
-          if (!native) {
-            return;
-          }
-          if (native.index !== playerStore.getState().index) {
-            applyNativeState(native);
-            return;
-          }
-          return PlayerManager.seekToIndex(native.index).then(() => PlayerManager.resume());
-        })
-        .catch(() => undefined);
-    }
-  }, 1500);
+  await PlayerManager.skip(step);
 }
 
 /** 当前队列的 generation 是否仍是 expected（供后台补齐判断队列是否已被替换/清空）。 */
@@ -1512,7 +1201,7 @@ export const playerActions = {
    * 返回本次队列的 generation，供 appendTracks 后台补齐时校验队列未被替换；
    * 无可播曲目时返回 null。
    */
-  async playTracks(tracks: PlayerTrack[], startIndex = 0): Promise<number | null> {
+  async playTracks(tracks: PlayerTrack[], startIndex = 0, isCompleteQueue = true): Promise<number | null> {
     const playable = tracks.filter((track) => track.hash);
     if (!playable.length) {
       return null;
@@ -1524,19 +1213,16 @@ export const playerActions = {
       playable.findIndex((track) => track.hash === targetHash)
     );
 
-    // 新队列 = 新一轮随机：历史从当前这首开始
-    resetShuffleHistory(index);
-    // 新队列 = 新一轮随机：洗牌袋和「下标→直链」缓存都必须清空。
-    // 只清袋子不清缓存会串歌：新队列里同样下标的歌会被旧的直链缓存判成「已解析」，
-    // 结果播出来的是上一条队列的歌（用户反馈「显示是歌单，播的却像每日推荐」）。
-    shuffleBag = [];
-    shuffleBagLength = 0;
+    // 新队列不得复用旧下标的直链。
     resolvedUris.clear();
 
-    failStreak = 0;
     const generation = ++queueGeneration;
-    playerStore.setState({ queue: playable });
-    await loadTrackAt(index);
+    resolvingIndexes.clear();
+    shuffleActive = false;
+    baseQueueHashes = playable.map((track) => track.hash);
+    queueComplete = isCompleteQueue;
+    playerStore.setState({ queue: playable, mode: playerStore.getState().mode === 'shuffle' ? 'sequence' : playerStore.getState().mode });
+    await loadTrackAt(index, false, true, true);
     return generation;
   },
 
@@ -1548,7 +1234,7 @@ export const playerActions = {
    * 播到已下发部分末尾时 `hasNextMediaItem()` 仍是 false —— 这就是「每日推荐第一页放完
    * 卡住、进不了第二页」的根因。
    */
-  async appendTracks(tracks: PlayerTrack[], generation: number): Promise<boolean> {
+  async appendTracks(tracks: PlayerTrack[], generation: number, completeAfterAppend = false): Promise<boolean> {
     if (generation !== queueGeneration) {
       return false;
     }
@@ -1560,6 +1246,10 @@ export const playerActions = {
 
     const seen = new Set(queue.map((track) => track.hash));
     const fresh = tracks.filter((track) => track.hash && !seen.has(track.hash));
+    if (shuffleActive && fresh.length) {
+      playerStore.setState({ error: '随机队列正在播出，暂不支持追加分页' });
+      return false;
+    }
     if (!fresh.length) {
       return true;
     }
@@ -1572,8 +1262,8 @@ export const playerActions = {
 
     try {
       // 先让原生列表长出来，成功之后才改 JS 队列：两边一旦错开，index→hash 映射就会串位
-      const items = fresh.map((track) => buildQueueItem(track, pendingUri(track.hash)));
-      const appended = await PlayerManager.appendItems(items);
+      const items = fresh.map((track) => buildQueueItem(track, (track.source === 'local' && track.localUri || pendingUri(track.hash))));
+      const appended = await PlayerManager.appendItems(items, completeAfterAppend);
       if (!appended) {
         console.warn('[player] 原生播放列表追加失败，队列保持原长度（下次重建队列时会补齐）');
         return false;
@@ -1591,6 +1281,9 @@ export const playerActions = {
       // playlistHashes 负责把原生下标映射回 JS 曲目，必须跟着一起长
       playlistHashes = [...playlistHashes, ...fresh.map((track) => track.hash)];
       playerStore.setState({ queue: [...current, ...fresh] });
+      baseQueueHashes = [...baseQueueHashes, ...fresh.map(track => track.hash)];
+      queueComplete = completeAfterAppend;
+      void PlayerManager.getState().then(state => { if (state && generation === queueGeneration) applyNativeState(state); });
       console.log(
         `[player] 队列已补齐：${current.length} → ${current.length + fresh.length} 首（原生列表同步追加）`
       );
@@ -1608,7 +1301,8 @@ export const playerActions = {
     const { queue, index } = playerStore.getState();
     const existing = queue.findIndex((item) => item.hash === track.hash);
     if (existing >= 0) {
-      await loadTrackAt(existing);
+      // 「点歌」是明确的播放意图：暂停中点同一队列里的歌也应开始播放。
+      await loadTrackAt(existing, false, true);
       return;
     }
 
@@ -1616,34 +1310,44 @@ export const playerActions = {
     // 歌单的后台补齐继续追加到队尾，顺序仍与歌单一致。
     const nextQueue = [...queue];
     nextQueue.splice(index + 1, 0, track);
-    failStreak = 0;
     playerStore.setState({ queue: nextQueue });
-    await loadTrackAt(index + 1);
+    await loadTrackAt(index + 1, false, true);
   },
 
   pause() {
     if (!playerStore.getState().track) {
       return;
     }
+    wantPlay = false;
     void PlayerManager.pause();
   },
 
   toggle() {
     const { track, playing, loading, error } = playerStore.getState();
-    if (!track || loading) {
+    if (!track) {
       return;
     }
 
-    if (error) {
-      void loadTrackAt(playerStore.getState().index);
-      return;
-    }
-
-    if (playing) {
+    if (loading) {
+      // 解析/切换中：只记录「用户要暂停」，并停掉还在响的旧曲；晚到的解析结果
+      // 会按 wantPlay=false 只加载不起播（避免「点了暂停，结果自己又响了」）。
+      wantPlay = false;
       void PlayerManager.pause();
       return;
     }
 
+    if (error) {
+      void loadTrackAt(playerStore.getState().index, true);
+      return;
+    }
+
+    if (playing) {
+      wantPlay = false;
+      void PlayerManager.pause();
+      return;
+    }
+
+    wantPlay = true;
     const { positionMs, durationMs } = progressStore.getState();
     if (durationMs > 0 && positionMs >= durationMs - 300) {
       void PlayerManager.seekToMs(0);
@@ -1671,38 +1375,124 @@ export const playerActions = {
     void PlayerManager.seekToMs(clamped);
   },
 
-  setMode(mode: PlayMode) {
-    playerStore.setState({ mode });
-    if (mode === 'shuffle') {
-      // 刚进入随机：历史从当前这首开始，向后才是新洗的序列
-      resetShuffleHistory(playerStore.getState().index);
+  async setMode(mode: PlayMode): Promise<boolean> {
+    const state = playerStore.getState();
+    const queue = state.queue;
+    if (mode === state.mode || !queue.length) return true;
+    const current = queue[state.index];
+    if (!current) return false;
+
+    if (nativeOwnsWorkFlag) {
+      // 路线 A Phase 2：模式切换 + 固定随机/恢复原序由原生统一规划并原子重排；
+      // JS 只按原生返回的 hash 顺序重排自己的元数据镜像（不再自己算 shuffle）。
+      const result = await PlayerManager.switchMode(mode);
+      if (!result) return false;
+      if (!result.ok) {
+        if (result.reason === 'incomplete') playerStore.setState({ error: '随机模式需先加载完整播放列表' });
+        return false;
+      }
+      if (result.order?.length) {
+        let reordered;
+        try {
+          reordered = remapByHashes(queue, result.order);
+        } catch {
+          return false;
+        }
+        playlistHashes = [...result.order];
+        if (result.base) baseQueueHashes = [...result.base];
+        shuffleActive = result.shuffleActive === true;
+        queueGeneration += 1;
+        resolvingIndexes.clear();
+        resolvedUris.clear();
+        const nextIndex =
+          typeof result.index === 'number' && result.index >= 0
+            ? result.index
+            : result.order.indexOf(current.hash);
+        playerStore.setState({
+          queue: reordered,
+          index: nextIndex,
+          track: current,
+          mode: result.mode ?? mode,
+          error: '',
+        });
+      } else {
+        shuffleActive = result.shuffleActive === true;
+        playerStore.setState({ mode: result.mode ?? mode, error: '' });
+      }
+      const latest = await PlayerManager.getState();
+      if (latest) applyNativeState(latest);
+      return true;
     }
-    // 曲目由原生播放列表推进 → 循环/随机必须同步过去
-    void applyPlaybackMode(mode).then(() => {
-      /*
-       * 模式切换后**按新模式重新预取**。
-       *
-       * 之前预取的「下一首」是按旧模式的 nextIndex 算的（例如顺序 → 随机），
-       * 切完模式立刻按下一首，原生会用新顺序走、而缓存里备好的是旧的下一首，
-       * 于是先停在别的歌上再跳。这里等原生模式真正生效后再重算一次。
-       */
-      console.log(`[play] 播放模式切换为 ${mode}，按新模式预取下一首`);
-      void prefetchNativeNext(`模式切换为 ${mode}`);
-    });
+
+    // ---- 旧 JS 路径：JS 自己规划随机顺序 / 调 reorderItems（仅 nativeOwnsWork=false 的回退）----
+    if (mode === 'shuffle' && !shuffleActive) {
+      // Do not claim the unseen paginated tail is shuffled. Fail closed until the
+      // complete queue is loaded, leaving native and JS modes unchanged.
+      const native = await PlayerManager.getState();
+      if (!queueComplete || !native || playlistHashes.length !== queue.length || native.mediaId !== current.hash) {
+        playerStore.setState({ error: '随机模式需先加载完整播放列表' });
+        return false;
+      }
+      const base = baseQueueHashes.length ? [...baseQueueHashes] : queue.map(track => track.hash);
+      let ids: string[];
+      try { ids = shuffleQueueHashes(base, current.hash, ++shuffleSeed); }
+      catch { return false; }
+      if (ids.length !== queue.length || ids.some((id, i) => !playlistHashes.includes(id))) return false;
+      const ok = await PlayerManager.reorderItems(ids, current.hash, native.epoch, 'shuffle');
+      if (!ok) return false;
+      const reordered = remapByHashes(queue, ids);
+      baseQueueHashes = base;
+      shuffleActive = true;
+      playlistHashes = [...ids];
+      queueGeneration += 1;
+      resolvingIndexes.clear();
+      resolvedUris.clear();
+      playerStore.setState({ queue: reordered, index: ids.indexOf(current.hash), track: current, mode: 'shuffle', error: '' });
+      const latest = await PlayerManager.getState();
+      if (latest?.mediaId === current.hash) {
+        workEpoch = latest.epoch;
+        issuedTargets = new Set(latest.targets.map(target => target.index));
+        writeProgress(latest);
+        serviceTargets(latest);
+      }
+      return true;
+    }
+
+    if (mode === 'sequence' && shuffleActive) {
+      const base = restoreQueueHashes(baseQueueHashes, current.hash);
+      if (base.length !== queue.length) return false;
+      const native = await PlayerManager.getState();
+      if (!native) return false;
+      const ok = await PlayerManager.reorderItems(base, current.hash, native.epoch, 'sequence');
+      if (!ok) return false;
+      const reordered = remapByHashes(queue, base);
+      playlistHashes = [...base];
+      shuffleActive = false;
+      baseQueueHashes = [];
+      queueGeneration += 1;
+      resolvingIndexes.clear();
+      resolvedUris.clear();
+      playerStore.setState({ queue: reordered, index: base.indexOf(current.hash), track: current, mode: 'sequence', error: '' });
+      const latest = await PlayerManager.getState();
+      if (latest?.mediaId === current.hash) {
+        workEpoch = latest.epoch;
+        issuedTargets = new Set(latest.targets.map(target => target.index));
+        writeProgress(latest);
+        serviceTargets(latest);
+      }
+      return true;
+    }
+
+    await applyPlaybackMode(mode);
+    playerStore.setState({ mode });
+    return true;
   },
 
   cycleMode() {
     const { mode } = playerStore.getState();
     const order: PlayMode[] = ['sequence', 'shuffle', 'single'];
     const next = order[(order.indexOf(mode) + 1) % order.length];
-    playerStore.setState({ mode: next });
-    if (next === 'shuffle') {
-      resetShuffleHistory(playerStore.getState().index);
-    }
-    void applyPlaybackMode(next).then(() => {
-      console.log(`[play] 播放模式切换为 ${next}，按新模式预取下一首`);
-      void prefetchNativeNext(`模式切换为 ${next}`);
-    });
+    void playerActions.setMode(next);
     return next;
   },
 
@@ -1718,15 +1508,11 @@ export const playerActions = {
   },
 
   async jumpTo(index: number) {
-    const { queue, mode } = playerStore.getState();
+    const { queue } = playerStore.getState();
     if (index < 0 || index >= queue.length) {
       return;
     }
 
-    // 手动点歌 = 新的一段随机历史起点（上一首应从这首往前回退）
-    if (mode === 'shuffle') {
-      resetShuffleHistory(index);
-    }
     await loadTrackAt(index);
   },
 
@@ -1737,6 +1523,19 @@ export const playerActions = {
     }
 
     const nextQueue = queue.filter((_, itemIndex) => itemIndex !== index);
+
+    if (shuffleActive) {
+      playerStore.setState({ error: '随机播放期间暂不支持删除队列曲目' });
+      return;
+    }
+    baseQueueHashes = nextQueue.map(track => track.hash);
+
+    if (shuffleActive) {
+      // Do not mutate one side of the Media3/base permutation until an ID-based delete transaction exists.
+      playerStore.setState({ error: '随机播放期间暂不支持删除队列曲目' });
+      return;
+    }
+    if (!shuffleActive) baseQueueHashes = nextQueue.map(track => track.hash);
 
     if (!nextQueue.length) {
       playerActions.clearQueue();
@@ -1749,21 +1548,27 @@ export const playerActions = {
       return;
     }
 
-    playerStore.setState({
-      queue: nextQueue,
-      index: index < currentIndex ? currentIndex - 1 : currentIndex,
+    const removed = queue[index];
+    const generation = queueGeneration;
+    void PlayerManager.removeItem(index, removed.hash).then((ok) => {
+      if (!ok || generation !== queueGeneration || playerStore.getState().queue !== queue) return;
+      const current = playerStore.getState();
+      playlistHashes = nextQueue.map((item) => item.hash);
+      resolvedUris.clear();
+      resolvingIndexes.clear();
+      playerStore.setState({ queue: nextQueue, index: nextQueue.findIndex((item) => item === current.track) });
+      void PlayerManager.getState().then((state) => { if (state) applyNativeState(state); });
     });
   },
 
   clearQueue() {
     loadSequence += 1;
     queueGeneration += 1;
-    if (advanceTimer) {
-      clearTimeout(advanceTimer);
-      advanceTimer = null;
-    }
 
-    // 原生 stop() 会一并清掉 MediaSession 的曲目与通知，无需再清锁屏控制。
+    playlistHashes = [];
+    resolvedUris.clear();
+    resolvingIndexes.clear();
+    wantPlay = false;
     playerStore.setState({
       ...INITIAL_PLAYER_STATE,
       mode: playerStore.getState().mode,

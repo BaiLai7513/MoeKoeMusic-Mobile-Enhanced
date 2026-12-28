@@ -1,10 +1,9 @@
 import { useSyncExternalStore } from 'react';
 
 import { showToast } from '@/components/ui/toast';
-import { getCurrentPlaybackRate } from '@/features/settings/store';
 
 import { PlayerManager } from './PlayerManager';
-import { playerActions } from './store';
+import { DeviceEventEmitter } from 'react-native';
 
 /**
  * 睡眠定时（到点先淡出音量，再暂停）。
@@ -143,215 +142,22 @@ function createStore<T extends object>(initial: T) {
 
 const sleepTimerStore = createStore(INITIAL_SLEEP_TIMER_STATE);
 
-let tickTimer: ReturnType<typeof setInterval> | null = null;
-
-/**
- * 淡出轮次的令牌。
- *
- * 淡出是「先 await 一下、再发一条原生命令」的异步循环，中途用户完全可能点「取消」。
- * 取消时把令牌 +1，正在跑的那一轮下一拍就发现对不上、立刻退出 ——
- * 比去 clearInterval 一个已经开始跑的 async 函数靠谱得多（那个根本停不下来）。
- */
-let fadeToken = 0;
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+/** Native service owns timer, fade, volume and pause. JS mirrors UI only. */
+let nativeSubscription: { remove(): void } | null = null;
+function subscribeNativeTimer() {
+  if (nativeSubscription) return;
+  nativeSubscription = DeviceEventEmitter.addListener('MoeKoePlayer:sleepTimer', (event: Record<string, unknown>) => {
+    const kind = event.kind === 'duration' || event.kind === 'track' ? event.kind : null;
+    sleepTimerStore.setState({ kind, minutes: kind === 'duration' && typeof event.minutes === 'number' ? event.minutes : null, deadlineAt: null, remainingMs: typeof event.remainingMs === 'number' ? event.remainingMs : 0, fading: event.fading === true });
+    if (event.completed === true) showToast('睡眠定时已到，已暂停播放');
   });
 }
-
-function ensureTicking() {
-  if (tickTimer) {
-    return;
-  }
-  tickTimer = setInterval(tick, TICK_MS);
-}
-
-function stopTicking() {
-  if (!tickTimer) {
-    return;
-  }
-  clearInterval(tickTimer);
-  tickTimer = null;
-}
-
-function now(): number {
-  return Date.now();
-}
-
-/**
- * 每秒自检一次「该不该停了」。
- *
- * 两个模式的判定方式不同，原因很实在：
- * - duration：纯时间戳比对，不依赖播放状态，暂停/切歌都不影响（见文件头说明）。
- * - track：只能问原生。JS 侧的进度**只在「前台且在播」时轮询**（见 store 的
- *   syncProgressPolling），锁屏听歌时那份进度是停摆的；用它会得出「歌永远不会结束」。
- *   直接问 getState 每秒一次开销极小，且锁屏/后台都是准的。
- */
-function tick() {
-  const { kind, deadlineAt, fading } = sleepTimerStore.getState();
-
-  if (kind === null) {
-    stopTicking();
-    return;
-  }
-
-  // 已经在淡出了，收尾交给 runFadeOut，别再重复触发
-  if (fading) {
-    return;
-  }
-
-  if (kind === 'duration') {
-    const remainingMs = (deadlineAt ?? 0) - now();
-    // 提前一个淡出时长动手：这样「淡完」的那一刻正好是用户设定的终点，
-    // 而不是「到点才开始淡、再听 2.5 秒才停」。
-    if (remainingMs <= FADE_MS) {
-      void runFadeOut();
-      return;
-    }
-    sleepTimerStore.setState({ remainingMs });
-    return;
-  }
-
-  void PlayerManager.getState().then((state) => {
-    // 期间可能已被取消、或换成了别的模式
-    const snapshot = sleepTimerStore.getState();
-    if (snapshot.kind !== 'track' || snapshot.fading) {
-      return;
-    }
-    if (!state || state.durationMs <= 0) {
-      return;
-    }
-
-    // 倍速下 media3 的 position 走的是**媒体时间**：2× 时 1 秒真实时间过去 2 秒媒体时间。
-    // 展示与阈值都换算成真实时间，否则 2× 放着的时候倒计时会显得「跳得飞快」。
-    const rate = getCurrentPlaybackRate();
-    const remainingMs = Math.max(0, state.durationMs - state.positionMs) / (rate > 0 ? rate : 1);
-
-    if (!state.playing) {
-      // 暂停在最后几秒时不淡出：那等于「暂停状态下把音量悄悄拧到 0」，
-      // 用户回来一按播放就是没声音。等它真的在播、真的走到末尾再处理。
-      sleepTimerStore.setState({ remainingMs });
-      return;
-    }
-
-    if (remainingMs <= FADE_MS + TRACK_END_MARGIN) {
-      void runFadeOut();
-      return;
-    }
-    sleepTimerStore.setState({ remainingMs });
-  });
-}
-
-/**
- * 淡出 → 暂停 → 还原音量。
- *
- * 为什么淡出放在 JS 侧：media3 的 volume 是瞬时值，没有渐变 API；
- * 分 10 步下发是唯一不碰原生播放循环的做法（每步约 250ms，听不出台阶）。
- *
- * 最后必须把音量**还原成 1**：这是设备级的播放音量，留着 0 会让下一次播放彻底没声音，
- * 而用户绝不可能想到是「昨晚那个睡眠定时」干的。另外 store 的开播钩子也会兜一次。
- */
-async function runFadeOut() {
-  const token = ++fadeToken;
-  stopTicking();
-  sleepTimerStore.setState({ fading: true, remainingMs: 0 });
-
-  for (let step = 1; step <= FADE_STEPS; step += 1) {
-    if (token !== fadeToken) {
-      // 被取消：音频由 cancel() 负责还原，这里安静退出
-      return;
-    }
-    await PlayerManager.setVolume(1 - step / FADE_STEPS);
-    await delay(FADE_STEP_MS);
-  }
-
-  if (token !== fadeToken) {
-    return;
-  }
-
-  playerActions.pause();
-  // 等 pause 真正落到原生再抬音量，否则最后那一下会「先响回来一瞬再停」
-  await delay(120);
-
-  if (token !== fadeToken) {
-    return;
-  }
-
-  await PlayerManager.setVolume(1);
-  sleepTimerStore.setState(INITIAL_SLEEP_TIMER_STATE);
-  showToast('睡眠定时已到，已暂停播放');
-}
-
-/** 取消定时，并把可能已经压低的音量还原。 */
-function cancel() {
-  const { kind, fading } = sleepTimerStore.getState();
-  if (kind === null) {
-    return;
-  }
-
-  fadeToken += 1;
-  stopTicking();
-  sleepTimerStore.setState(INITIAL_SLEEP_TIMER_STATE);
-
-  if (fading) {
-    // 走到这里说明淡出已经开始：音量必须还原，否则就是永久静音
-    void PlayerManager.setVolume(1);
-  }
-  showToast('已取消睡眠定时');
-}
-
+subscribeNativeTimer();
+function setTimer(action: 'duration' | 'track' | 'cancel', minutes = 0): Promise<boolean> { return PlayerManager.sleepTimer(action, minutes); }
 export const sleepTimerActions = {
-  /** 按分钟数定时。切歌不影响它 —— 定的是「多久之后关」，与放到第几首无关。 */
-  start(minutes: number) {
-    /*
-     * 范围校验的主体在面板里（那里能就着输入框给出「最长 12 小时」这类具体提示），
-     * 这里只是兜底：将来若有别的入口直接调 start，也不至于把 deadline 推到
-     * 几十小时之后。非法值**静默忽略**，避免和面板的提示叠成两条 toast。
-     */
-    if (
-      !Number.isFinite(minutes) ||
-      minutes < SLEEP_TIMER_MIN_MINUTES ||
-      minutes > SLEEP_TIMER_MAX_MINUTES
-    ) {
-      return;
-    }
-
-    // 之前可能正处在淡出里：先作废那一轮，避免它继续往下压音量/暂停
-    fadeToken += 1;
-    sleepTimerStore.setState({
-      kind: 'duration',
-      minutes,
-      deadlineAt: now() + minutes * 60_000,
-      remainingMs: minutes * 60_000,
-      fading: false,
-    });
-    void PlayerManager.setVolume(1);
-    ensureTicking();
-    showToast(`已设置：${minutes} 分钟后停止播放`);
-  },
-
-  /**
-   * 「本曲结束」。
-   *
-   * 注意语义：这里的「不重置」体现在**定时本身不会因为切歌被取消**，
-   * 但剩余时间会跟着换成新歌的剩余时长 —— 「本曲结束」本来就该跟着当前这首走。
-   */
-  startTrack() {
-    fadeToken += 1;
-    sleepTimerStore.setState({
-      kind: 'track',
-      minutes: null,
-      deadlineAt: null,
-      remainingMs: 0,
-      fading: false,
-    });
-    void PlayerManager.setVolume(1);
-    ensureTicking();
-    showToast('已设置：本曲结束后停止播放');
-  },
-
-  cancel,
+  start(minutes: number) { if (!Number.isFinite(minutes) || minutes < SLEEP_TIMER_MIN_MINUTES || minutes > SLEEP_TIMER_MAX_MINUTES) return; void setTimer('duration', minutes).then(ok => { if (ok) showToast('已设置：' + minutes + ' 分钟后停止播放'); }); },
+  startTrack() { void setTimer('track').then(ok => { if (ok) showToast('已设置：本曲结束后停止播放'); }); },
+  cancel() { void setTimer('cancel').then(ok => { if (ok) showToast('已取消睡眠定时'); }); },
 };
 
 export function useSleepTimer(): SleepTimerState {

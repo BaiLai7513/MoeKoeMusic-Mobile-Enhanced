@@ -2,14 +2,14 @@
   "expo": {
     "name": "MoeKoe",
     "slug": "moekoe",
-    "version": "1.0.6",
+    "version": "1.0.7",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "moekoe",
     "userInterfaceStyle": "automatic",
     "android": {
       "package": "com.moekoe.music",
-      "versionCode": 16,
+      "versionCode": 17,
       "adaptiveIcon": {
         "backgroundColor": "#F6F9FF",
         "foregroundImage": "./assets/images/android-icon-foreground.png"
@@ -60,7 +60,8 @@
       "./plugins/with-media3",
       "./plugins/with-gradle-props",
       "./plugins/with-player",
-      "./plugins/with-vip-alarm"
+      "./plugins/with-vip-alarm",
+      "./plugins/with-compose-player-preview"
     ],
     "experiments": {
       "typedRoutes": true,

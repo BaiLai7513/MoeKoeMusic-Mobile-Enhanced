@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { NativeModules, Platform } from 'react-native';
 
 import { DEFAULT_ACCENT_ID, isAccentPresetId, type AccentPresetId } from '@/constants/accents';
 import {
@@ -73,6 +74,30 @@ function createStore<T extends object>(initial: T) {
 
 const settingsStore = createStore(INITIAL_SETTINGS_STATE);
 
+type NativePreferencesBridge = {
+  /** 把 JS 侧音质/倍速偏好同步给原生（Compose 全屏页读 NativePlayerPrefs）；成功回 true。 */
+  syncPreferences?: (quality: AudioQuality, rate: PlaybackRate) => Promise<boolean>;
+};
+
+/**
+ * 把当前音质/倍速偏好同步给原生侧（`MoeKoeLibrary.syncPreferences`）。
+ *
+ * 设置的写入与持久化是同步热路径：这里不等待、不阻塞、不抛错；原生模块不存在
+ * （旧包 / 非 Android / 测试环境）时静默忽略。Compose 全屏页据此初始化音质与倍速。
+ */
+function syncNativePreferences(quality: AudioQuality, rate: PlaybackRate): void {
+  try {
+    if (Platform.OS !== 'android') {
+      return;
+    }
+    const bridge = NativeModules.MoeKoeLibrary as NativePreferencesBridge | undefined;
+    // 可选链 + Promise.resolve：模块/方法不存在时静默跳过；返回的 Promise 失败也只吞掉、不阻塞设置写入。
+    void Promise.resolve(bridge?.syncPreferences?.(quality, rate)).catch(() => undefined);
+  } catch {
+    // 原生桥不可用或调用失败时静默忽略，不影响设置落盘与 UI。
+  }
+}
+
 function isThemeMode(value: unknown): value is ThemeMode {
   return value === 'system' || value === 'light' || value === 'dark';
 }
@@ -83,18 +108,23 @@ let hydrationPromise: Promise<void> | null = null;
 export function hydrateSettings(): Promise<void> {
   if (!hydrationPromise) {
     hydrationPromise = (async () => {
-      const stored = await readStoredAppearance();
-      settingsStore.setState({
-        themeMode: stored && isThemeMode(stored.themeMode) ? stored.themeMode : 'system',
-        accentId: stored && isAccentPresetId(stored.accentId) ? stored.accentId : DEFAULT_ACCENT_ID,
-        quality:
-          stored && isAudioQuality(stored.quality) ? stored.quality : DEFAULT_AUDIO_QUALITY,
-        rate: stored && isPlaybackRate(stored.rate) ? stored.rate : DEFAULT_PLAYBACK_RATE,
-        hydrated: true,
-      });
-    })().catch(() => {
-      settingsStore.setState({ hydrated: true });
-    });
+      try {
+        const stored = await readStoredAppearance();
+        settingsStore.setState({
+          themeMode: stored && isThemeMode(stored.themeMode) ? stored.themeMode : 'system',
+          accentId: stored && isAccentPresetId(stored.accentId) ? stored.accentId : DEFAULT_ACCENT_ID,
+          quality:
+            stored && isAudioQuality(stored.quality) ? stored.quality : DEFAULT_AUDIO_QUALITY,
+          rate: stored && isPlaybackRate(stored.rate) ? stored.rate : DEFAULT_PLAYBACK_RATE,
+          hydrated: true,
+        });
+      } catch {
+        settingsStore.setState({ hydrated: true });
+      }
+      // 水合完成后把有效偏好同步给原生（Compose 全屏页首帧读 NativePlayerPrefs）。
+      const { quality, rate } = settingsStore.getState();
+      syncNativePreferences(quality, rate);
+    })();
   }
   return hydrationPromise;
 }
@@ -116,10 +146,13 @@ export const settingsActions = {
   setQuality(quality: AudioQuality) {
     settingsStore.setState({ quality });
     persist();
+    // 同步给原生；用 setState 后的当前 rate，保证两者一致且不阻塞同步调用。
+    syncNativePreferences(quality, settingsStore.getState().rate);
   },
   setPlaybackRate(rate: PlaybackRate) {
     settingsStore.setState({ rate });
     persist();
+    syncNativePreferences(settingsStore.getState().quality, rate);
   },
 };
 

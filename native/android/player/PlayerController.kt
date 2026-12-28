@@ -15,6 +15,82 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import java.io.File
+import androidx.media3.common.MediaItem
+import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.source.CompositeMediaSource
+import androidx.media3.exoplayer.source.MediaPeriod
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.TimelineWithUpdatedMediaItem
+import androidx.media3.exoplayer.upstream.Allocator
+
+// Media3 exposes the waiting slot through MaskingMediaSource. Do not give that
+// mask a timeline/period to read until the address has actually resolved.
+internal class PendingGateFactory(private val real: MediaSource.Factory) : MediaSource.Factory by real {
+    override fun createMediaSource(mediaItem: MediaItem): MediaSource =
+        if (mediaItem.isWaitingForAddress()) WaitingSource(mediaItem, ::createRealSource) else createRealSource(mediaItem)
+
+    // DefaultMediaSourceFactory lazily initializes its delegate cache. The
+    // waiting slot attaches from the playback thread; ordinary items are created on main.
+    private fun createRealSource(item: MediaItem): MediaSource = synchronized(real) { real.createMediaSource(item) }
+}
+
+private fun MediaItem.isWaitingForAddress() = localConfiguration?.uri?.scheme == PlayerController.PENDING_URI_SCHEME
+
+private class WaitingSource(
+    @Volatile private var item: MediaItem,
+    private val createRealSource: (MediaItem) -> MediaSource,
+) : CompositeMediaSource<Unit>() {
+    private var prepared = false
+    private var child: MediaSource? = null
+
+    override fun getMediaItem() = item
+
+    // Called on the application thread. Media3 uses this to keep the existing
+    // source holder (shuffle slot + window/period UID), not add then remove it.
+    override fun canUpdateMediaItem(mediaItem: MediaItem): Boolean {
+        val previous = item
+        return previous.isWaitingForAddress() && previous.mediaId == mediaItem.mediaId &&
+            mediaItem.localConfiguration != null && !mediaItem.isWaitingForAddress()
+    }
+
+    // Called on the playback thread. If this slot is not prepared yet, store
+    // the real item and let normal lazy preparation attach its child later.
+    override fun updateMediaItem(mediaItem: MediaItem) {
+        if (!canUpdateMediaItem(mediaItem)) return
+        item = mediaItem
+        if (prepared) attachResolvedChild()
+    }
+
+    override fun prepareSourceInternal(mediaTransferListener: TransferListener?) {
+        super.prepareSourceInternal(mediaTransferListener)
+        prepared = true
+        attachResolvedChild()
+    }
+
+    private fun attachResolvedChild() {
+        val resolved = item
+        if (child != null || resolved.isWaitingForAddress()) return
+        val source = createRealSource(resolved)
+        child = source // preparation may publish the timeline synchronously
+        prepareChildSource(Unit, source)
+    }
+
+    override fun onChildSourceInfoRefreshed(id: Unit, source: MediaSource, timeline: androidx.media3.common.Timeline) =
+        refreshSourceInfo(TimelineWithUpdatedMediaItem.create(timeline, item))
+
+    // The outer MaskingMediaSource creates its deferred period when the real
+    // child publishes its first timeline, preserving the original mask UID.
+    override fun createPeriod(id: MediaSource.MediaPeriodId, allocator: Allocator, startPositionUs: Long): MediaPeriod =
+        checkNotNull(child).createPeriod(id, allocator, startPositionUs)
+
+    override fun releasePeriod(mediaPeriod: MediaPeriod) = checkNotNull(child).releasePeriod(mediaPeriod)
+
+    override fun releaseSourceInternal() {
+        super.releaseSourceInternal()
+        prepared = false
+        child = null
+    }
+}
 
 /**
  * ExoPlayer 的构造与持有。
@@ -72,27 +148,20 @@ class PlayerController(context: Context) {
     /** 交给 [MusicPlayerService] 构建 MediaSession 用；不要在本类之外调它的控制方法。 */
     val player: ExoPlayer = ExoPlayer.Builder(appContext)
         .setMediaSourceFactory(
-            DefaultMediaSourceFactory(
+            PendingGateFactory(DefaultMediaSourceFactory(
                 /*
                  * DefaultDataSource 按 scheme 分流：
                  * - content:// / file:// 等本地地址它自己处理 —— **不经过播放缓存**，
                  *   否则每次播本地文件都会往缓存里再抄一份，纯属浪费；
-                 * - http(s) 才落到作为 base 传进来的缓存数据源。
+                 * - http(s) 延续设备版本的直连行为，不回放历史磁盘缓存。
                  */
-                DefaultDataSource.Factory(appContext, cacheDataSourceFactory)
+                DefaultDataSource.Factory(appContext, httpDataSourceFactory)
             )
-                // 未解析直链的占位符一旦被播到，默认策略会退避重试约 7 秒
-                // （用户观感就是「一首放完卡住」）。这里对占位符直接不重试，
-                // 把错误立刻抛给 JS 的自愈逻辑去解析真链并重播。
+                // Only real media reaches the load policy; pending items never open a DataSource.
                 .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy() {
                     override fun getRetryDelayMsFor(
                         loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo
                     ): Long {
-                        // media3 1.11 的 LoadErrorInfo 字段是 loadEventInfo / mediaLoadData /
-                        // exception / errorCount，URI 在 loadEventInfo.dataSpec 里。
-                        if (loadErrorInfo.loadEventInfo.dataSpec.uri.scheme == PENDING_URI_SCHEME) {
-                            return C.TIME_UNSET
-                        }
 
                         /*
                          * 真实直链的网络错误：先**快速重试 3 次**（0.3s / 0.6s / 0.9s）。
@@ -119,7 +188,7 @@ class PlayerController(context: Context) {
                         }
                         return 1000L * loadErrorInfo.errorCount
                     }
-                })
+                }))
         )
         // 拔耳机/断开蓝牙时自动暂停
         .setHandleAudioBecomingNoisy(true)
@@ -152,6 +221,20 @@ class PlayerController(context: Context) {
          * 必须与 JS 侧 `PlayerManager.PENDING_URI_PREFIX` 保持一致。
          */
         const val PENDING_URI_SCHEME = "moekoe-pending"
+
+        /** Preserve the existing one-time migration; never target user downloads. */
+        fun purgePlaybackCacheOnce(context: Context) {
+            val prefs = context.getSharedPreferences("moekoe_player_prefs", Context.MODE_PRIVATE)
+            if (prefs.getBoolean("media_cache_purged_v3", false)) return
+            try {
+                val old = File(context.applicationContext.filesDir, "media-cache")
+                if (!old.exists() || (old.canonicalFile == old.absoluteFile && old.deleteRecursively())) {
+                    prefs.edit().putBoolean("media_cache_purged_v3", true).apply()
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("MoeKoePlayer", "旧播放缓存未清理", e)
+            }
+        }
 
         /** 播放缓存上限 512MB：音频体积不大，够存几十首无损。超出按 LRU 淘汰。 */
         private const val CACHE_MAX_BYTES = 512L * 1024 * 1024

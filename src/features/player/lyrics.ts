@@ -1,6 +1,7 @@
 import { mobileApi } from '@/lib/kugou-api';
 import { readCache, writeCache } from '@/lib/offline-cache';
 
+import { PlayerManager } from './PlayerManager';
 import type { LyricLine, PlayerTrack } from './types';
 
 /** 歌词的离线缓存键前缀（配合歌曲 hash）。 */
@@ -65,6 +66,21 @@ export async function loadLyricLines(track: PlayerTrack): Promise<LyricLine[]> {
   }
 
   const cacheKey = LYRICS_CACHE_PREFIX + track.hash;
+
+  // 原生优先：search_lyric + lyric 两段式已迁到原生，返回原始 LRC；解析与缓存仍在 JS。
+  // 原生不可用/失败时回落下面的 JS 网络路径。
+  try {
+    const nativeLrc = await PlayerManager.fetchLyrics(track.hash, track.albumAudioId ?? null);
+    if (typeof nativeLrc === 'string' && nativeLrc.trim()) {
+      const lines = parseLrc(nativeLrc);
+      if (lines.length) {
+        void writeCache(cacheKey, lines);
+        return lines;
+      }
+    }
+  } catch {
+    // 忽略：回落到 JS 网络路径
+  }
 
   try {
     const searchResponse = await mobileApi.search_lyric({

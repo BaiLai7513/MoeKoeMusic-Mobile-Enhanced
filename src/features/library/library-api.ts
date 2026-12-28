@@ -1,7 +1,7 @@
 import type { PlayerTrack } from '@/features/player/types';
 import { pickNumber, pickStringLike, pickText, toRecord, toRecords } from '@/lib/api-parse';
 import { sizedImage } from '@/lib/format';
-import { bootstrapMobileApi, getApiSession, mobileApi } from '@/lib/kugou-api';
+import { bootstrapMobileApi, getApiSession, invalidateApiCache, mobileApi } from '@/lib/kugou-api';
 
 export type LibraryPlaylist = {
   /** 写操作(加歌/删歌/删歌单)用的 ID。 */
@@ -155,6 +155,8 @@ export async function addTracksToPlaylist(listid: string, tracks: PlayerTrack[])
 
   const response = await mobileApi.playlist_tracks_add({ listid, data });
   ensureOk(response.body, '收藏失败');
+  // 歌单曲目缓存必须失效：否则后续刷新「我喜欢」映射 / 重进歌单页会命中旧列表。
+  invalidateApiCache('playlist_track_all');
 }
 
 /**
@@ -169,6 +171,8 @@ export async function removeTracksFromPlaylist(listid: string, fileids: string[]
   await bootstrapMobileApi();
   const response = await mobileApi.playlist_tracks_del({ listid, fileids: fileids.join(',') });
   ensureOk(response.body, '移除失败');
+  // 同上：删歌后旧曲目缓存会让已移除的歌在列表页 / 红心映射里「复活」。
+  invalidateApiCache('playlist_track_all');
 }
 
 export type PlaylistTrackRef = {
@@ -185,6 +189,13 @@ const TRACK_REF_MAX_PAGES = 4;
  */
 export async function fetchPlaylistTrackRefs(gid: string): Promise<PlaylistTrackRef[]> {
   await bootstrapMobileApi();
+  /*
+   * 「我喜欢」映射是取消喜欢 / 红心状态的依据，必须拿最新的一版：
+   * - JS 侧加歌 / 删歌后上面已失效缓存；
+   * - 原生全屏页（NativeLibrary）也会直接改「我喜欢」，JS 收不到写操作的失效信号，
+   *   所以每次重新拉映射前都先失效一次 playlist_track_all 缓存。
+   */
+  invalidateApiCache('playlist_track_all');
   const refs: PlaylistTrackRef[] = [];
 
   for (let page = 1; page <= TRACK_REF_MAX_PAGES; page += 1) {

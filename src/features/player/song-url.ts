@@ -2,7 +2,7 @@ import { normalizeDurationMs } from '@/lib/format';
 import { mobileApi } from '@/lib/kugou-api';
 import { getSessionSnapshot } from '@/lib/kugou-api/session';
 import { PlayerManager } from './PlayerManager';
-import { readCache, writeCache } from '@/lib/offline-cache';
+import { writeCache } from '@/lib/offline-cache';
 import { getCurrentAudioQuality } from '@/features/settings/store';
 import { searchSongs } from '@/features/search/search-api';
 
@@ -52,7 +52,15 @@ export type PlaybackUnavailableReason =
   /** 缺 VIP，或服务端没给出更明确的原因 —— 领到 VIP 后值得重新解析一次。 */
   | 'vip'
   /** 本地文件地址缺失 —— 与账号无关。 */
-  | 'local-missing';
+  | 'local-missing'
+  /** 触发风控/安全验证 —— 立刻停止解析链，继续打接口只会加剧风控。 */
+  | 'risk'
+  /** 整条解析链超过总时限（弱网/服务端慢）—— 提示重试，不再无限降级。 */
+  | 'timeout'
+  /** 所有候选都是「请求没到服务器」（断网 / Network Error）—— 不是 VIP/版权结论，联网后重试即可。 */
+  | 'network'
+  /** 被新的切歌/解析取代（内部取消信号）—— 不展示，也不计入失败次数。 */
+  | 'aborted';
 
 export class PlaybackUnavailableError extends Error {
   readonly reason: PlaybackUnavailableReason;
@@ -63,7 +71,98 @@ export class PlaybackUnavailableError extends Error {
   }
 }
 
-type ResolvedSongSourceX = 0;
+/** 风控 / 安全验证判定（对齐桌面版 `utils/riskVerify.js` 的 isRiskError）。 */
+function getHeaderValue(headers: Record<string, string> | undefined, name: string): string {
+  if (!headers) return '';
+  const lower = name.toLowerCase();
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === lower);
+  return key ? String(headers[key] ?? '') : '';
+}
+
+function riskEventId(body: unknown, headers?: Record<string, string>): string {
+  const data = toRecord(body);
+  const nested = toRecord(data.data);
+  const candidates = [
+    data.ssaCode,
+    data.ssa_code,
+    nested.ssaCode,
+    nested.ssa_code,
+    getHeaderValue(headers, 'ssa-code'),
+    getHeaderValue(headers, 'ssa'),
+    getHeaderValue(headers, 'ssaCode'),
+  ];
+  return String(candidates.find((item) => Boolean(item)) ?? '').trim();
+}
+
+function isRiskPayload(body: unknown, headers?: Record<string, string>): boolean {
+  const data = toRecord(body);
+  const nested = toRecord(data.data);
+  const code = Number(data.error_code || data.errcode || nested.error_code || nested.errcode || 0);
+  const failed = Number(data.status ?? nested.status ?? 0) === 0;
+  return code === 20028 || (failed && Boolean(riskEventId(body, headers)));
+}
+
+/** API 层对失败响应会 reject 出 MobileApiResult，这里统一识别风控。 */
+function isRiskError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as {
+    status?: unknown;
+    cookie?: unknown;
+    body?: unknown;
+    headers?: Record<string, string>;
+    message?: unknown;
+  };
+  if (typeof candidate.status === 'number' && Array.isArray(candidate.cookie)) {
+    return isRiskPayload(candidate.body, candidate.headers);
+  }
+  return typeof candidate.message === 'string' && candidate.message.includes('验证');
+}
+
+/**
+ * 这次请求是不是「根本没到服务器」（断网 / DNS / socket / Network Error）？
+ *
+ * 弱网时所有档位都会抛 Network Error；旧代码一路降级到兜底分支后统一抛成 'vip'，
+ * 于是断网会被误报成「此曲需要 VIP 权益」还会触发领取流程。这里把它单独识别出来。
+ */
+function isTransportError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as {
+    status?: unknown;
+    message?: unknown;
+    body?: { status?: unknown; msg?: { message?: unknown; name?: unknown } };
+  };
+  // mobileApi 的请求封装把传输层异常包成 status 502 + body.msg(AxiosError)。
+  if (record.status === 502) return true;
+  const name = String(record.body?.msg?.name ?? '');
+  const message = String(record.body?.msg?.message ?? record.message ?? '');
+  return name === 'AxiosError' || /network error|failed to fetch|timeout|socket|ENOTFOUND|ECONN/i.test(message);
+}
+
+function riskBlocked(): PlaybackUnavailableError {
+  return new PlaybackUnavailableError('账号触发安全验证，请稍后重试', 'risk');
+}
+
+function abortedError(): PlaybackUnavailableError {
+  return new PlaybackUnavailableError('已取消', 'aborted');
+}
+
+function timeoutError(): PlaybackUnavailableError {
+  return new PlaybackUnavailableError('解析超时，请检查网络后重试', 'timeout');
+}
+
+/** 整条解析链的总时限（原生优先 + JS 兜底的所有降级尝试都算在内）。 */
+const RESOLVE_DEADLINE_MS = 25_000;
+
+type ResolveOptions = {
+  quality?: AudioQuality;
+  /** 当前曲（用户意图）解析：会让原生端更旧的解析提前退出；预取传 false。 */
+  priority?: boolean;
+  /** 调用方取消信号（切歌 / 队列替换后返回 true）。 */
+  shouldAbort?: () => boolean;
+  /** 总时限；测试可注入更短值。 */
+  deadlineMs?: number;
+};
+
 export type ResolvedSongSource = {
   uri: string;
   durationMs: number;
@@ -186,6 +285,9 @@ export async function fetchAvailableQualities(track: PlayerTrack): Promise<Audio
  * 2. 由设置里的目标音质生成降级链（目标 → … → 128）
  * 3. 逐档请求 `/song/url`，跳过 `status !== 1`、`extName === 'mp4'`、无 url 的结果
  * 4. 第一个成功的即采用 —— 「高音质优先，拿不到就降级」
+ *
+ * 当前入口策略：**原生优先**（原生 resolver 与上面 1–4 完全对齐，真机验证「不解析错」），
+ * 原生熔断/失败时才走下面的 JS 兜底链（priv_url → 快速通道 → 特权逐档）。
  */
 /**
  * 由响应里的体积/时长反推**实际**音质（参考 md3Music 的实现）。
@@ -228,17 +330,20 @@ function qualityFromBitrate(body: Record<string, unknown>, extName: string): Aud
 /**
  * 原生解析的熔断状态。
  *
- * 原生解析当前在部分账号上会被服务端拒（`token api error 20018`），每次失败还要
- * 走 500ms+1500ms 两次退避 —— 如果不熔断，前台每首歌都会白等 ~2 秒再回落到 JS。
- * 连续失败 3 次就停用 10 分钟，期间直接走 JS，后台兜底仍由原生负责（那边不阻塞前台）。
+ * 原生现在是**主解析**（与 JS 同一套 privilege → song_url）；连续失败 3 次就停用 10 分钟，
+ * 期间直接走 JS 解析链，避免每首歌都先白等一次原生失败。
  */
 let nativeResolveFailures = 0;
 let nativeResolveDisabledUntil = 0;
 
-/** 走原生解析（Kotlin）；不可用、被熔断或失败返回 null。 */
+/**
+ * 走原生解析（Kotlin，主解析路径）；被熔断、不可用或失败返回 null。
+ * 风控（`risk`）会抛出 `PlaybackUnavailableError('risk')`，由上层立刻中止整条解析链。
+ */
 async function tryResolveViaNative(
   track: PlayerTrack,
-  target: AudioQuality
+  target: AudioQuality,
+  priority: boolean
 ): Promise<ResolvedSongSource | null> {
   if (Date.now() < nativeResolveDisabledUntil) {
     return null;
@@ -247,9 +352,13 @@ async function tryResolveViaNative(
     const result = await PlayerManager.resolveUrl(
       track.hash,
       track.albumAudioId ?? null,
-      target
+      target,
+      priority
     );
-    if (!result?.uri) {
+    if (result && 'risk' in result) throw riskBlocked();
+    // 被更新的当前曲解析取代：立刻中止整条链，不要回落到 JS 兜底（那只会拖慢新歌）。
+    if (result && 'aborted' in result) throw abortedError();
+    if (!result || !result.uri) {
       nativeResolveFailures += 1;
       if (nativeResolveFailures >= 3) {
         nativeResolveFailures = 0;
@@ -272,21 +381,17 @@ async function tryResolveViaNative(
       quality,
       extName,
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof PlaybackUnavailableError && (error.reason === 'risk' || error.reason === 'aborted')) throw error;
     return null;
   }
 }
 
-let nativeSessionSynced = false;
+let nativeSessionFingerprint: string | null = null;
+let nativeSessionGeneration = 0;
+let nativeSessionQueue: Promise<void> = Promise.resolve();
 
-/** 把登录态与音质同步给原生解析器（会话只同步一次，音质每次都更新）。 */
-function syncNativeResolver(quality: AudioQuality): void {
-  void PlayerManager.setPreferredQuality(quality);
-  if (nativeSessionSynced) {
-    return;
-  }
-  nativeSessionSynced = true;
-
+function buildNativeSession(): Record<string, string> {
   const snapshot = getSessionSnapshot();
   const map: Record<string, string> = {};
   // KUGOU_API_MID 是 api 层实际使用的设备 mid（request.js 从 cookie 里读它）
@@ -305,8 +410,41 @@ function syncNativeResolver(quality: AudioQuality): void {
       map[key] = value;
     }
   }
-  console.log(`[songurl] 同步原生解析会话：${Object.keys(map).join(',') || '（无）'}`);
-  void PlayerManager.setResolverSession(map);
+  return map;
+}
+
+function sessionFingerprint(session: Record<string, string>): string {
+  // 仅比较内存值，不记录或输出任何会话凭据。
+  return JSON.stringify(Object.keys(session).sort().map((key) => [key, session[key]]));
+}
+
+/** 同步音质并在会话变化时更新原生 resolver；代数防止旧异步调用回写缓存。返回同步完成的 Promise。 */
+export function syncNativeResolver(quality: AudioQuality): Promise<void> {
+  void PlayerManager.setPreferredQuality(quality);
+  const session = buildNativeSession();
+  const fingerprint = sessionFingerprint(session);
+  if (fingerprint !== nativeSessionFingerprint) {
+    // 空会话可能只是首次启动尚未 hydrate；不缓存为“已同步”，后续登录仍会重发。
+    nativeSessionFingerprint = Object.keys(session).length ? fingerprint : null;
+    const generation = ++nativeSessionGeneration;
+    nativeSessionQueue = nativeSessionQueue.then(async () => {
+      if (generation !== nativeSessionGeneration) return;
+      await PlayerManager.setResolverSession(session);
+    }).catch(() => undefined);
+  }
+  return nativeSessionQueue;
+}
+
+/** clearApiSession 清理完成后调用，确保下一次登录重新同步。 */
+export async function clearNativeResolverSession(): Promise<void> {
+  const generation = ++nativeSessionGeneration;
+  // Null ensures a genuinely empty first snapshot is never treated as synced.
+  nativeSessionFingerprint = null;
+  nativeSessionQueue = nativeSessionQueue.then(async () => {
+    if (generation !== nativeSessionGeneration) return;
+    await PlayerManager.setResolverSession({});
+  }).catch(() => undefined);
+  await nativeSessionQueue;
 }
 
 /** `/v6/priv_url` 请求体里的 qualities 顺序，响应 url 数组按它对齐。 */
@@ -331,10 +469,10 @@ async function tryResolveViaPrivUrl(
   chain: AudioQuality[]
 ): Promise<ResolvedSongSource | null> {
   try {
-    const response = await mobileApi.song_url_new({
-      hash: track.hash,
-      album_audio_id: track.albumAudioId,
-    });
+    // 不传 album_audio_id：歌单解析出的 album 音频 ID 可能与 hash 指向另一版本（与 /song/url 同理），
+    // 对齐桌面版「只按 hash 定位」的原则。
+    const response = await mobileApi.song_url_new({ hash: track.hash });
+    if (isRiskPayload(response.body, response.headers)) throw riskBlocked();
     const raw = toRecord(response.body);
     const body = raw.data ? toRecord(raw.data) : raw;
 
@@ -367,6 +505,8 @@ async function tryResolveViaPrivUrl(
     }
     return null;
   } catch (error) {
+    if (error instanceof PlaybackUnavailableError && error.reason === 'risk') throw error;
+    if (isRiskError(error)) throw riskBlocked();
     console.log('[songurl] priv_url 失败，回落到逐档解析:', error);
     return null;
   }
@@ -374,7 +514,7 @@ async function tryResolveViaPrivUrl(
 
 async function resolveSongSourceRaw(
   track: PlayerTrack,
-  options?: { quality?: AudioQuality }
+  options?: ResolveOptions
 ): Promise<ResolvedSongSource> {
   // 本地文件：地址现成的，跳过全部在线解析（也不该受音质设置影响）
   if (track.source === 'local') {
@@ -391,17 +531,37 @@ async function resolveSongSourceRaw(
 
   const target = options?.quality ?? getCurrentAudioQuality();
   const chain = qualityFallbackChain(target);
-
+  const priority = options?.priority !== false;
+  const deadline = Date.now() + (options?.deadlineMs ?? RESOLVE_DEADLINE_MS);
   /*
-   * 把登录态与目标音质同步给原生。
-   *
-   * 原生在「播放出错且 JS 没响应（后台被冻结）」时会自己用这份会话去解析直链并原地重播，
-   * 这是后台切歌不再卡住的关键。会话只在第一次解析时同步一次，音质每次解析前更新。
+   * 取消/超时检查点：切歌或队列替换后，旧解析链在下一个网络请求前就退出，
+   * 不再把整条「原生 → priv_url → 快速通道 → 特权逐档」跑完（那会拖慢新歌并放大请求量）；
+   * 整条链超过总时限也会停下并给出「解析超时」，不会无限转圈。
    */
-  syncNativeResolver(target);
+  const ensureActive = () => {
+    if (options?.shouldAbort?.()) throw abortedError();
+    if (Date.now() > deadline) throw timeoutError();
+  };
+
+  ensureActive();
+  /*
+   * 原生优先：先等登录态/音质同步完成，再让原生解析直链（与 JS 同一套 privilege → 分档 hash → song_url）。
+   *
+   * 原生解析连续失败会熔断 10 分钟，期间直接走下面的 JS 解析链；
+   * 命中风控时 `tryResolveViaNative` 会抛 `PlaybackUnavailableError('risk')` 立刻中止。
+   */
+  await syncNativeResolver(target);
+  ensureActive();
+  const nativeSource = await tryResolveViaNative(track, target, priority);
+  ensureActive();
+  if (nativeSource) {
+    void writeCache(SOURCE_CACHE_PREFIX + track.hash, nativeSource);
+    console.log(`[songurl] ${track.title} → ${nativeSource.quality} 解析成功（原生优先）`);
+    return nativeSource;
+  }
 
   /*
-   * 其次 `/v6/priv_url`（api 里的 `song_url_new`）：**一次请求带回全部音质的直链**。
+   * JS 兜底（原生熔断/失败时才走）：`/v6/priv_url`（api 里的 `song_url_new`）一次请求带回全部音质的直链。
    *
    * 参考 md3Music 的做法 —— 它用这个接口取 `qualities[9]` 数组，再按需挑档，
    * 比「逐档请求 /song/url」少了 2–3 次往返：切歌更快、请求更少、失败面更小。
@@ -409,7 +569,9 @@ async function resolveSongSourceRaw(
    * （也可能是单个字符串），空档位向下回退。
    * 拿不到就完全回落到原来的「快速通道 + 特权逐档」流程，行为不变。
    */
+  ensureActive();
   const privUrlSource = await tryResolveViaPrivUrl(track, chain);
+  ensureActive();
   if (privUrlSource) {
     void writeCache(SOURCE_CACHE_PREFIX + track.hash, privUrlSource);
     console.log(`[songurl] ${track.title} → ${privUrlSource.quality} 解析成功（priv_url 一次拿全）`);
@@ -426,7 +588,12 @@ async function resolveSongSourceRaw(
    */
   const speculative = (async (): Promise<ResolvedSongSource | null> => {
     try {
-      const response = await mobileApi.song_url({ hash: track.hash, quality: target });
+      const response = await mobileApi.song_url({
+        hash: track.hash,
+        quality: target,
+        ppage_id: '356753938',
+      });
+      if (isRiskPayload(response.body, response.headers)) throw riskBlocked();
       const body = toRecord(response.body);
       if (Number(body.status ?? 0) !== 1) {
         return null;
@@ -449,12 +616,15 @@ async function resolveSongSourceRaw(
         quality: qualityFromBitrate(body, speculativeExt),
         extName: speculativeExt,
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof PlaybackUnavailableError && error.reason === 'risk') throw error;
+      if (isRiskError(error)) throw riskBlocked();
       return null;
     }
   })();
 
   let privileged: QualityCandidate[] = [];
+  let privilegeRisk = false;
   const privilegedPromise = (async (): Promise<QualityCandidate[]> => {
     try {
       /*
@@ -465,15 +635,25 @@ async function resolveSongSourceRaw(
        * 我们之前多传了 album_id，反而可能让服务端按另一版本去匹配。
        */
       const response = await mobileApi.privilege_lite({ hash: track.hash });
+      if (isRiskPayload(response.body, response.headers)) {
+        privilegeRisk = true;
+        return [];
+      }
       return extractPrivilegedQualities(response.body);
     } catch (error) {
+      if (isRiskError(error)) {
+        privilegeRisk = true;
+        return [];
+      }
       // 特权接口失败不该导致整首歌播不了，退化为用原 hash 逐档尝试
       console.warn('[player] 查询歌曲特权失败，改为逐档尝试:', error);
       return [];
     }
   })();
 
+  // 注意：不要在这之前再插 ensureActive —— speculative 在 risk 时会 reject，必须先 await 接住。
   const fastSource = await speculative;
+  ensureActive();
   if (fastSource) {
     // 快速通道命中也写回缓存，供离线重放与 hash 复用
     void writeCache(SOURCE_CACHE_PREFIX + track.hash, fastSource);
@@ -482,9 +662,13 @@ async function resolveSongSourceRaw(
   }
 
   privileged = await privilegedPromise;
+  ensureActive();
+  if (privilegeRisk) throw riskBlocked();
 
   const candidates = buildCandidates(privileged, chain, track.hash);
   let lastStatus = 0;
+  // 候选全部是传输层异常（断网）时，最后走 'network' 而不是被兜底成 'vip'。
+  let transportFailures = 0;
 
   // 直链解析是「放不了」类问题的第一现场，保留一条精简诊断日志：
   // 能一眼看出是特权没拿到、还是逐档都失败、还是被 mp4/空 url 挡掉。
@@ -495,6 +679,7 @@ async function resolveSongSourceRaw(
   );
 
   for (const candidate of candidates) {
+    ensureActive();
     try {
       /*
        * 只传 hash + quality，**不要传 album_id / album_audio_id**。
@@ -510,7 +695,10 @@ async function resolveSongSourceRaw(
       const response = await mobileApi.song_url({
         hash: candidate.hash,
         quality: candidate.quality,
+        ppage_id: '356753938',
       });
+      ensureActive();
+      if (isRiskPayload(response.body, response.headers)) throw riskBlocked();
 
       const body = toRecord(response.body);
       const status = Number(body.status ?? 0);
@@ -558,12 +746,21 @@ async function resolveSongSourceRaw(
 
       return resolved;
     } catch (error) {
+      if (
+        error instanceof PlaybackUnavailableError &&
+        (error.reason === 'risk' || error.reason === 'aborted' || error.reason === 'timeout')
+      ) {
+        throw error;
+      }
+      if (isRiskError(error)) throw riskBlocked();
+      if (isTransportError(error)) transportFailures += 1;
       // 单档失败继续试下一档；全部失败后由下面的统一错误兜底
       console.log(`[songurl] ${candidate.quality} 请求异常，降级下一档:`, error);
       continue;
     }
   }
 
+  ensureActive();
   console.warn(`[songurl] ${track.title} 全部档位均失败，最后 status=${lastStatus}`);
 
   /*
@@ -579,17 +776,9 @@ async function resolveSongSourceRaw(
     throw new PlaybackUnavailableError('这首歌暂无版权，无法播放', 'copyright');
   }
 
-  /*
-   * 原生解析**兜底**（JS 各档都失败后才用）。
-   *
-   * 1.0.5 是原生优先 → 「我喜欢」里雲雀/夏夜の蝉鸣被解析成另一首歌；
-   * 改成 JS 优先后这两首正常。原生只保留兜底能力，兼顾后台 JS 冻结的场景。
-   */
-  const nativeFallback = await tryResolveViaNative(track, target);
-  if (nativeFallback) {
-    void writeCache(SOURCE_CACHE_PREFIX + track.hash, nativeFallback);
-    console.log(`[songurl] ${track.title} → ${nativeFallback.quality} 解析成功（原生兜底）`);
-    return nativeFallback;
+  if (candidates.length > 0 && transportFailures === candidates.length) {
+    console.warn(`[songurl] ${track.title} 全部候选均为网络异常，按网络错误处理`);
+    throw new PlaybackUnavailableError('网络连接异常，请检查网络后重试', 'network');
   }
 
   // 离线兜底：改用上次解析出的直链。
@@ -611,7 +800,7 @@ function guessExtension(uri: string): string {
 /** 对照日志：解析时长 vs 列表时长，并打印同名搜索结果的 hash（用于定位「喜欢列表 hash 错」）。 */
 export async function resolveSongSource(
   track: PlayerTrack,
-  options?: { quality?: AudioQuality }
+  options?: ResolveOptions
 ): Promise<ResolvedSongSource> {
   const source = await resolveSongSourceRaw(track, options);
   const expected = track.durationMs ?? 0;

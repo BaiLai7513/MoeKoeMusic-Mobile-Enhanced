@@ -17,6 +17,7 @@ import { Spinner, Text, View, XStack, YStack } from 'tamagui';
 import { Artwork } from '@/components/ui/artwork';
 import { useSleepTimer } from '@/features/player/sleep-timer';
 import { playerActions, usePlayer, usePlayerProgress } from '@/features/player/store';
+import { openPlayerPage } from '@/features/system/player-preview';
 import { useIsDark, usePalette } from '@/hooks/use-palette';
 import { formatLongClock } from '@/lib/format';
 
@@ -105,7 +106,21 @@ export function MiniPlayer() {
     }
 
     lastOpenPlayerAt = now;
-    router.push('/player');
+    /*
+     * 优先打开原生 Compose 全屏播放页；原生模块/Activity 不可用或启动失败时
+     * 回退到旧 React 路由 `/player`（Phase 1 保留的兼容路径）。
+     * openPlayerPage 内部已吞掉所有异常并返回 false，这里再兜一层以防万一。
+     */
+    void openPlayerPage(isDark, palette.accent).then(
+      (opened) => {
+        if (!opened) {
+          router.push('/player');
+        }
+      },
+      () => {
+        router.push('/player');
+      }
+    );
   }
 
   return (

@@ -20,11 +20,20 @@ const {
   withAndroidManifest,
   withMainApplication,
   withDangerousMod,
+  withAppBuildGradle,
+  withProjectBuildGradle,
 } = require('@expo/config-plugins');
 
 const SERVICE_NAME = 'com.moekoe.music.player.MusicPlayerService';
+const COMPOSE_PREVIEW_NAME = 'com.moekoe.music.compose.PlayerPreviewActivity';
 const PACKAGE_CLASS = 'com.moekoe.music.player.PlayerPackage';
 const NATIVE_SRC_REL = path.join('native', 'android', 'player');
+const COMPOSE_SRC_REL = path.join('native', 'android', 'compose');
+const COMPOSE_MARKER = 'with-player-compose-preview';
+// Separate from src/main: disabling the flag excludes stale generated files without deleting them.
+const COMPOSE_SOURCE_SET = 'src/composePlayerPreview/java';
+const COMPOSE_DEST_REL = path.join('android', 'app', COMPOSE_SOURCE_SET, 'com', 'moekoe', 'music', 'compose');
+const COMPOSE_COMPILER = 'org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.1.20';
 const JAVA_DEST_REL = path.join(
   'android',
   'app',
@@ -41,7 +50,55 @@ const KEYSTORE_DEST_REL = path.join('android', 'app', 'debug.keystore');
 const PKG_MARKER = 'with-player-package';
 
 /** 1) 把暂存的原生源码拷回 android/ */
-function withPlayerSources(config) {
+function composeBlock(section, lines) {
+  return [`// >>> ${COMPOSE_MARKER}:${section}`, ...lines, `// <<< ${COMPOSE_MARKER}:${section}`].join('\n');
+}
+
+function updateComposeBlock(contents, section, enabled, anchor, lines, indent = '') {
+  const eol = contents.includes('\r\n') ? '\r\n' : '\n';
+  const existing = new RegExp(`^${indent}// >>> ${COMPOSE_MARKER}:${section}\\r?\\n[\\s\\S]*?^${indent}// <<< ${COMPOSE_MARKER}:${section}(?:\\r?\\n|$)`, 'gm');
+  const cleaned = contents.replace(existing, '');
+  if (!enabled) return cleaned;
+  if (!anchor.test(cleaned)) throw new Error(`[with-player] Cannot configure Compose: ${section}`);
+  const block = composeBlock(section, lines).split('\n').map((line) => indent + line).join(eol);
+  return cleaned.replace(anchor, (match) => `${match}${block}${eol}`);
+}
+
+function configureComposeRoot(contents, enabled) {
+  return updateComposeBlock(contents, 'compiler', enabled,
+    /^    classpath\(['"]org\.jetbrains\.kotlin:kotlin-gradle-plugin['"]\)[ \t]*\r?\n/m,
+    [`classpath("${COMPOSE_COMPILER}")`], '    ');
+}
+
+function configureComposeApp(contents, enabled) {
+  contents = updateComposeBlock(contents, 'plugin', enabled,
+    /^apply plugin: ['"]org\.jetbrains\.kotlin\.android['"][ \t]*\r?\n/m,
+    ['apply plugin: "org.jetbrains.kotlin.plugin.compose"']);
+  contents = updateComposeBlock(contents, 'features', enabled, /^android\s*\{[ \t]*\r?\n/m,
+    ['buildFeatures { compose true }', `sourceSets.main.java.srcDir('${COMPOSE_SOURCE_SET}')`], '    ');
+  return updateComposeBlock(contents, 'dependencies', enabled, /^dependencies\s*\{[ \t]*\r?\n/m, [
+    'implementation "androidx.activity:activity-compose:1.10.1"',
+    'implementation "androidx.compose.ui:ui-android:1.9.3"',
+    'implementation "androidx.compose.foundation:foundation-android:1.9.3"',
+    'implementation "androidx.compose.runtime:runtime-android:1.9.3"',
+    // Same Material3 artifact as @expo/ui; the cache has the AAR but may lack repository metadata.
+    'implementation "androidx.compose.material3:material3-android:1.5.0-alpha17"',
+    'implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"',
+  ], '    ');
+}
+
+function composeGradleMod(transform, enabled) {
+  return (cfg) => {
+    if (cfg.modResults.language !== 'groovy') {
+      if (!enabled) return cfg;
+      throw new Error('[with-player] Compose preview requires Groovy Gradle files');
+    }
+    cfg.modResults.contents = transform(cfg.modResults.contents, enabled);
+    return cfg;
+  };
+}
+
+function withPlayerSources(config, composeEnabled) {
   return withDangerousMod(config, [
     'android',
     async (cfg) => {
@@ -55,6 +112,10 @@ function withPlayerSources(config) {
 
       fs.mkdirSync(destDir, { recursive: true });
 
+      // Deterministic Media3 reorder planner is part of the player source set.
+      const reorderPlan = 'PlaylistReorderPlan.kt';
+      const reorderPlanPath = path.join(srcDir, reorderPlan);
+      if (fs.existsSync(reorderPlanPath)) fs.copyFileSync(reorderPlanPath, path.join(destDir, reorderPlan));
       const copied = [];
       for (const name of fs.readdirSync(srcDir)) {
         if (!name.endsWith('.kt') && !name.endsWith('.java')) continue;
@@ -67,13 +128,28 @@ function withPlayerSources(config) {
       }
 
       console.log(`[with-player] 已拷贝 ${copied.length} 个原生源文件: ${copied.join(', ')}`);
+
+      // Compose 全屏预览：源码与播放器一起由 Expo prebuild 同步，绝不在 android/ 手改。
+      const composeSrc = path.join(projectRoot, COMPOSE_SRC_REL);
+      const composeDest = path.join(projectRoot, COMPOSE_DEST_REL);
+      if (composeEnabled) {
+        if (!fs.existsSync(path.join(composeSrc, 'PlayerPreviewActivity.kt'))) {
+          throw new Error('[with-player] Missing PlayerPreviewActivity.kt');
+        }
+        fs.mkdirSync(composeDest, { recursive: true });
+        for (const name of fs.readdirSync(composeSrc)) {
+          if (name.endsWith('.kt') || name.endsWith('.java')) {
+            fs.copyFileSync(path.join(composeSrc, name), path.join(composeDest, name));
+          }
+        }
+      }
       return cfg;
     },
   ]);
 }
 
 /** 2) 声明 MediaSessionService */
-function withPlayerService(config) {
+function withPlayerService(config, composeEnabled) {
   return withAndroidManifest(config, (cfg) => {
     const application = cfg.modResults.manifest.application?.[0];
     if (!application) {
@@ -84,11 +160,7 @@ function withPlayerService(config) {
     const already = application.service.some(
       (entry) => entry.$?.['android:name'] === SERVICE_NAME
     );
-    if (already) {
-      return cfg;
-    }
-
-    application.service.push({
+    if (!already) application.service.push({
       $: {
         'android:name': SERVICE_NAME,
         'android:exported': 'true',
@@ -101,6 +173,14 @@ function withPlayerService(config) {
       ],
     });
 
+    // Compose 预览 Activity 仅同应用内部可启动，和 MediaSession 共用播放器。
+    if (application.activity) {
+      application.activity = application.activity.filter((entry) => entry.$?.['android:name'] !== COMPOSE_PREVIEW_NAME);
+    }
+    if (composeEnabled) {
+      application.activity = application.activity || [];
+      application.activity.push({ $: { 'android:name': COMPOSE_PREVIEW_NAME, 'android:exported': 'false' } });
+    }
     return cfg;
   });
 }
@@ -167,7 +247,12 @@ function withDebugKeystore(config) {
 }
 
 module.exports = function withPlayer(config) {
-  return withDebugKeystore(
-    withPlayerPackage(withPlayerService(withPlayerSources(config)))
+  const composeEnabled = process.env.MOEKOE_COMPOSE_PLAYER_PREVIEW === '1';
+  const configured = withDebugKeystore(
+    withPlayerPackage(withPlayerService(withPlayerSources(config, composeEnabled), composeEnabled))
+  );
+  return withAppBuildGradle(
+    withProjectBuildGradle(configured, composeGradleMod(configureComposeRoot, composeEnabled)),
+    composeGradleMod(configureComposeApp, composeEnabled)
   );
 };

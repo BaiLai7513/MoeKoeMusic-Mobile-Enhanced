@@ -14,6 +14,7 @@ import com.facebook.react.uimanager.ViewManager
  * - [DownloadModule]    —— 调用系统下载器下载歌曲（名字 `MoeKoeDownload`）
  * - [LocalMusicModule]  —— 扫描本地音乐库（名字 `MoeKoeLocalMusic`）
  * - [VipAlarmModule]    —— 每日 VIP 的下次可领取时间与闹钟排期（名字 `MoeKoeVipAlarm`）
+ * - [NativeLibraryModule] —— 原生分享与播放偏好同步（名字 `MoeKoeLibrary`）
  *
  * 闹钟相关的两个广播接收者（[VipAlarmReceiver] / [VipBootReceiver]）不在 `getPackages()`
  * 里注册 —— 它们是 manifest 组件，由 `plugins/with-vip-alarm.js` 在 prebuild 时声明。
@@ -30,6 +31,7 @@ class PlayerPackage : ReactPackage {
             DownloadModule(reactContext),
             LocalMusicModule(reactContext),
             VipAlarmModule(reactContext),
+            NativeLibraryModule(reactContext),
         )
 
     override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =

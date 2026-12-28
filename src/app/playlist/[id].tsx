@@ -374,7 +374,8 @@ export default function PlaylistScreen() {
           ...current,
           loading: false,
           loadingMore: false,
-          hasMore: page === 1 ? current.hasMore : false,
+          // 分页失败保留 hasMore：列表不静默截断，再次上滑会重试本页。
+          hasMore: current.hasMore,
           error: error instanceof Error ? error.message : '歌单加载失败',
         }));
       });

@@ -17,7 +17,7 @@ let bootstrapPromise: Promise<void> | null = null;
  * 统一响应缓存（参考 md3Music 的 api 层缓存）。
  *
  * 只缓存**只读**接口，并且按接口给不同 TTL：直链/特权 10 分钟（签名链接会过期）、
- * 搜索 5 分钟、歌词 12 小时、歌单曲目 2 分钟（用户可能刚改动）。
+ * 搜索 5 分钟、歌词 12 小时、歌单曲目 30 秒（加歌/删歌后会主动失效，这里只兜底跨端修改）。
  * 上限 512 条 / 16MB，按插入顺序淘汰（FIFO），键里带 userid 避免串号。
  */
 const CACHE_TTLS: Record<string, number> = {
@@ -30,7 +30,7 @@ const CACHE_TTLS: Record<string, number> = {
   search_mv: 5 * 60 * 1000,
   search_mixed: 5 * 60 * 1000,
   lyric: 12 * 60 * 60 * 1000,
-  playlist_track_all: 2 * 60 * 1000,
+  playlist_track_all: 30 * 1000,
   album_song: 5 * 60 * 1000,
 };
 
@@ -77,6 +77,28 @@ function writeCacheEntry(key: string, value: MobileApiResult): void {
     const removed = responseCache.get(oldest);
     responseCache.delete(oldest);
     cachedBytes -= removed?.bytes ?? 0;
+  }
+}
+
+/**
+ * 让接口响应缓存失效。
+ *
+ * 歌单类接口会被写操作改变：加歌/删歌/喜欢之后若继续命中旧缓存，会出现
+ * 「刚加的歌拿不到 fileid、取消喜欢失败」「已移除的歌被旧缓存复活」。
+ * 所以写操作成功后显式清掉对应接口的缓存；调用时也可不传 name 清空全部。
+ */
+export function invalidateApiCache(name?: GeneratedModuleName): void {
+  if (!name) {
+    responseCache.clear();
+    cachedBytes = 0;
+    return;
+  }
+  const needle = `|${name}|`;
+  for (const [key, entry] of [...responseCache.entries()]) {
+    if (key.includes(needle)) {
+      responseCache.delete(key);
+      cachedBytes -= entry.bytes;
+    }
   }
 }
 
@@ -189,4 +211,6 @@ export async function clearApiSession(): Promise<void> {
   bootstrapPromise = null;
   resetKugouApiRuntime();
   await clearSession();
+  const { clearNativeResolverSession } = await import('@/features/player/song-url');
+  await clearNativeResolverSession();
 }

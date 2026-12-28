@@ -37,9 +37,20 @@ import com.facebook.react.jstasks.HeadlessJsTaskConfig
  */
 class VipClaimService : HeadlessJsTaskService() {
 
+    /** startForeground 失败时置位：onStartCommand 不再启动 headless 任务（避免 FGS 超时崩溃）。 */
+    private var promotingFailed = false
+
     override fun onCreate() {
         super.onCreate()
         promoteToForeground()
+    }
+
+    override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
+        if (promotingFailed) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return super.onStartCommand(intent, flags, startId)
     }
 
     override fun getTaskConfig(intent: android.content.Intent?): HeadlessJsTaskConfig =
@@ -88,8 +99,11 @@ class VipClaimService : HeadlessJsTaskService() {
                 startForeground(NOTI_ID, notification)
             }
         } catch (error: Throwable) {
-            // 转前台失败不阻断任务：headless 本身还能跑几十秒，够发一次请求
-            Log.w(TAG, "转前台失败（任务照跑，但可能被系统提前回收）", error)
+            // 转前台失败后继续跑会踩「ForegroundServiceDidNotStartInTime」→ 进程崩溃。
+            // 直接收摊：接收者仍会写 pending 标记，下次打开 App 再补领 —— 不能拿崩溃换一次领取。
+            promotingFailed = true
+            Log.w(TAG, "转前台失败，停止本次领取（留待下次打开 App 补领）", error)
+            stopSelf()
         }
     }
 

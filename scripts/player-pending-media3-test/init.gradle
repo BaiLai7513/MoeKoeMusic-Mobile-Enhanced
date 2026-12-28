@@ -1,0 +1,14 @@
+// Run in an isolated app build; no phone, credentials, network audio or APK install.
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    def testSources = new File(project.rootProject.projectDir, '../scripts/player-pending-media3-test')
+    project.plugins.withId('com.android.application') {
+        project.android.sourceSets.test.java.srcDir(testSources)
+        project.android.testOptions.unitTests.all {
+            // android-all-instrumented artifacts are published on Maven Central.
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+        }
+        project.dependencies.add('testImplementation', 'junit:junit:4.13.2')
+        project.dependencies.add('testImplementation', 'org.robolectric:robolectric:4.16.1')
+    }
+}

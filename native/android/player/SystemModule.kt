@@ -1,8 +1,11 @@
 package com.moekoe.music.player
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -91,8 +94,86 @@ class SystemModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    private fun playerPreviewComponent() = ComponentName(reactContext.packageName, PLAYER_PREVIEW_ACTIVITY)
+
+    @Suppress("DEPRECATION")
+    private fun hasPrivatePlayerPreview(): Boolean = try {
+        val info = reactContext.packageManager.getActivityInfo(playerPreviewComponent(), 0)
+        info.packageName == reactContext.packageName && info.enabled && !info.exported
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+
+    @ReactMethod
+    fun isPlayerPreviewAvailable(promise: Promise) {
+        promise.resolve(hasPrivatePlayerPreview())
+    }
+
+    @ReactMethod
+    fun openPlayerPreview(promise: Promise) {
+        val activity = reactContext.currentActivity
+        if (activity == null) {
+            promise.resolve(false)
+            return
+        }
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed || !hasPrivatePlayerPreview()) {
+                promise.resolve(false)
+                return@runOnUiThread
+            }
+            try {
+                activity.startActivity(Intent().setComponent(playerPreviewComponent()))
+                promise.resolve(true)
+            } catch (_: ActivityNotFoundException) {
+                promise.resolve(false)
+            } catch (_: SecurityException) {
+                promise.resolve(false)
+            }
+        }
+    }
+
+    /**
+     * 打开 Compose 全屏播放页（Phase 1 默认入口）。
+     *
+     * 与旧 [openPlayerPreview] 走同一套「同应用内部 Activity」校验；Intent 额外带
+     * `dark` / `accent` extras 供原生页首帧主题使用。Activity 不存在/不可启动时
+     * resolve(false)，由 JS 回退到旧 React 播放页。
+     */
+    @ReactMethod
+    fun openPlayerPage(dark: Boolean, accent: String?, promise: Promise) {
+        val activity = reactContext.currentActivity
+        if (activity == null) {
+            promise.resolve(false)
+            return
+        }
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed || !hasPrivatePlayerPreview()) {
+                promise.resolve(false)
+                return@runOnUiThread
+            }
+            val started = try {
+                val intent = Intent().setComponent(playerPreviewComponent()).apply {
+                    putExtra(EXTRA_DARK, dark)
+                    if (accent != null) putExtra(EXTRA_ACCENT, accent)
+                }
+                activity.startActivity(intent)
+                true
+            } catch (error: Throwable) {
+                // 包括 ActivityNotFoundException / SecurityException 等：一律回退 JS 旧页。
+                Log.w(TAG, "启动原生播放页失败", error)
+                false
+            }
+            promise.resolve(started)
+        }
+    }
+
     companion object {
         const val NAME = "MoeKoeSystem"
+        private const val PLAYER_PREVIEW_ACTIVITY = "com.moekoe.music.compose.PlayerPreviewActivity"
+        private const val EXTRA_DARK = "dark"
+        private const val EXTRA_ACCENT = "accent"
         private const val TAG = "MoeKoeSystem"
     }
 }

@@ -14,8 +14,7 @@ import type { PlayerTrack } from './types';
  * 原生播放器的 JS 门面（对应改造清单 §2.1 的 PlayerManager）。
  *
  * 职责边界：
- * - 原生只负责「播一首直链 + 状态回流」，**不维护队列**；队列/播放模式由 JS 侧
- *   `features/player/store.ts` 维护，避免两边各持一份队列导致状态不同步。
+ * - Media3 持有可播队列、循环和随机顺序；JS 提供元数据、直链及业务事件。
  * - 进度（position）刻意不走事件推送，而是 JS 在前台播放中按需 `getNativeState()` 轮询，
  *   避免高频过桥、也避免退到后台后白耗电。
  *
@@ -35,6 +34,7 @@ export type NativePlayerState = {
   buffering: boolean;
   positionMs: number;
   durationMs: number;
+  mode: 'sequence' | 'shuffle' | 'single';
   mediaId: string | null;
   /** 当前在 ExoPlayer 播放列表中的下标；用于跟随系统切歌。 */
   index: number;
@@ -46,6 +46,23 @@ export type NativePlayerState = {
   nextIndex: number;
   previousIndex: number;
   error: string | null;
+  epoch: number;
+  jsOwnsWork: boolean;
+  /**
+   * 路线 A：原生自己调度直链解析 / 预取 / 失败重试（前台也跑）。
+   * 为 true 时 JS 不再做前台预取、pending/错误恢复；缺省/false 保持旧的「前台 JS 负责」路径
+   * （旧快照与现有单测兼容，也方便回退）。
+   */
+  nativeOwnsWork?: boolean;
+  playWhenReady: boolean;
+  pendingSource: boolean;
+  /** 原生已把当前曲目标记为「终止失败」并暂停（后台失败 / 等待超时）；回前台可据此自愈一次。 */
+  terminal?: boolean;
+  failureId: number;
+  targets: { index: number; hash: string }[];
+  /** 路线 A Phase 2：模式/顺序权威在原生（JS 只做镜像标志）。 */
+  shuffleActive?: boolean;
+  queueComplete?: boolean;
 };
 
 type PlayerMetadataPayload = {
@@ -54,6 +71,8 @@ type PlayerMetadataPayload = {
   artist: string;
   albumTitle: string;
   artworkUrl: string;
+  albumAudioId: string | null;
+  local: boolean;
 };
 
 /** 一项播放列表条目：元数据 + 播放地址（可以是占位符，稍后 replaceItem 换成真链）。 */
@@ -73,29 +92,65 @@ export function pendingUri(mediaId: string): string {
   return `${PENDING_URI_PREFIX}${mediaId}`;
 }
 
+/** 原生解析直链的返回：成功（含直链信息）、风控拦截（risk=true）、或失败（null）。 */
+export type NativeResolveResult =
+  | { risk: true }
+  | { aborted: true }
+  | { uri: string; quality: string; extName: string; durationMs: number; fileSize: number };
+
+/** 路线 A Phase 2：原生 switchMode 的返回（无 order = 只改了循环模式，无重排）。 */
+export type SwitchModeResult = {
+  ok: boolean;
+  mode: 'sequence' | 'shuffle' | 'single';
+  reason?: string;
+  order?: string[];
+  base?: string[];
+  index?: number;
+  shuffleActive?: boolean;
+  queueComplete?: boolean;
+};
+
+/** 路线 A Phase 3：原生 playIndex（原地跳转/重试事务）的返回。 */
+export type PlayIndexResult = {
+  ok: boolean;
+  reason?: string;
+  index?: number;
+};
+
 type MoeKoePlayerModule = {
-  setPlaylist(items: NativeQueueItem[], startIndex: number): Promise<boolean>;
-  replaceItem(index: number, url: string, metadata: PlayerMetadataPayload): Promise<boolean>;
-  appendItems(items: NativeQueueItem[]): Promise<boolean>;
+  setPlaylist(items: NativeQueueItem[], startIndex: number, autoPlay: boolean, complete: boolean, newQueue: boolean): Promise<boolean>;
+  replaceItem(index: number, url: string, metadata: PlayerMetadataPayload, epoch: number): Promise<boolean>;
+  claimRetry(epoch: number, id: number, index: number, hash: string): Promise<boolean>;
+  finishFailure(epoch: number, id: number, index: number, hash: string, message: string): Promise<boolean>;
+  appendItems(items: NativeQueueItem[], completeAfterAppend: boolean): Promise<boolean>;
   seekToIndex(index: number, autoPlay?: boolean): Promise<boolean>;
-  setPlaybackMode(repeatMode: number, shuffleEnabled: boolean): Promise<boolean>;
+  setPlaybackMode(repeatMode: number, shuffleEnabled: boolean, mode: 'sequence' | 'shuffle' | 'single'): Promise<boolean>;
+  reorderItems(mediaIds: string[], currentMediaId: string, epoch: number, mode: 'sequence' | 'shuffle' | 'single'): Promise<boolean>;
+  switchMode(mode: 'sequence' | 'shuffle' | 'single'): Promise<SwitchModeResult>;
+  playIndex(index: number, autoPlay: boolean, retry: boolean): Promise<PlayIndexResult>;
+  skip(step: number): Promise<boolean>;
+  removeItem(index: number, hash: string): Promise<boolean>;
   pause(): Promise<boolean>;
   resume(): Promise<boolean>;
   stop(): Promise<boolean>;
   seekTo(positionMs: number): Promise<boolean>;
   setRate(rate: number): Promise<boolean>;
   setVolume(volume: number): Promise<boolean>;
+  sleepTimer(action: 'duration' | 'track' | 'cancel' | 'refresh', minutes: number): Promise<boolean>;
   getState(): Promise<NativePlayerState | null>;
   /** 同步登录态给原生兜底解析（JS 冻结时原生自己解析直链）。 */
   setResolverSession(session: Record<string, string>): Promise<boolean>;
   /** 同步目标音质给原生兜底解析。 */
   setPreferredQuality(quality: string): Promise<boolean>;
-  /** 原生解析直链；不可用时返回 null。 */
+  /** 原生解析直链；风控返回 { risk: true }；不可用/失败返回 null。 */
   resolveUrl(
     hash: string,
     albumAudioId: string | null,
-    quality: string
-  ): Promise<{ uri: string; quality: string; extName: string; durationMs: number; fileSize: number } | null>;
+    quality: string,
+    priority: boolean
+  ): Promise<NativeResolveResult | null>;
+  /** 原生拉取歌词，返回原始 LRC 文本或 null；解析仍由 JS parseLrc 完成。 */
+  fetchLyrics(hash: string, albumAudioId: string | null): Promise<string | null>;
 };
 
 /**
@@ -119,12 +174,8 @@ function toNativePlaybackMode(mode: 'sequence' | 'shuffle' | 'single'): NativePl
     case 'single':
       return { repeatMode: NATIVE_REPEAT_MODE.one, shuffleEnabled: false };
     case 'shuffle':
-      /*
-       * **不用原生 shuffle**：随机顺序改由 JS 的「洗牌袋」决定
-       * （打乱整张列表 → 播过的丢弃 → 袋空重洗），保证一轮内不重复。
-       * 原生只负责顺序推进；JS 每次把下一首算好后 seek 过去，
-       * 因为下一首是确定的，就能提前解析直链 —— 后台切歌不再等解析。
-       */
+      // The visible Media3 queue is already a fixed Fisher-Yates permutation.
+      // Keep native shuffle disabled so cards, UI and automatic advance share one order.
       return { repeatMode: NATIVE_REPEAT_MODE.all, shuffleEnabled: false };
     case 'sequence':
     default:
@@ -134,10 +185,6 @@ function toNativePlaybackMode(mode: 'sequence' | 'shuffle' | 'single'): NativePl
 
 /** 只在本文件内部用于注册事件监听，不对外导出。 */
 const PLAYER_STATE_EVENT = 'MoeKoePlayer:state';
-const PLAYER_COMMAND_EVENT = 'MoeKoePlayer:command';
-
-/** 来自通知栏 / 锁屏 / 耳机的切歌命令。 */
-export type NativePlayerCommand = 'next' | 'previous';
 
 const native = NativeModules.MoeKoePlayer as MoeKoePlayerModule | undefined;
 
@@ -164,6 +211,8 @@ async function guarded(action: string, run: () => Promise<unknown>): Promise<voi
 function metadataFor(track: PlayerTrack): PlayerMetadataPayload {
   return {
     mediaId: track.hash,
+    albumAudioId: track.albumAudioId ?? null,
+    local: track.source === 'local',
     title: track.title ?? '',
     artist: track.artist ?? '',
     albumTitle: track.album ?? '',
@@ -218,19 +267,6 @@ export function onNativeState(
   return DeviceEventEmitter.addListener(PLAYER_STATE_EVENT, listener);
 }
 
-/**
- * 通知栏 / 锁屏 / 耳机上的「上/下一首」。
- *
- * 原生侧刻意没有把整个队列交给 ExoPlayer：每首歌的直链都要单独调酷狗
- * /song/url（签名在 JS 侧），没法预置 URI。所以让 MediaSession 把命令
- * 桥回来，由 JS 解析地址后调用 [PlayerManager.seekToIndex]。
- */
-export function onNativeCommand(
-  listener: (command: NativePlayerCommand) => void
-): EmitterSubscription {
-  return DeviceEventEmitter.addListener(PLAYER_COMMAND_EVENT, listener);
-}
-
 export const PlayerManager = {
   isAvailable: isNativePlayerAvailable,
 
@@ -241,19 +277,44 @@ export const PlayerManager = {
    * JS 随后会用 [replaceItem] 提前把「当前 + 后面几首」换成真链。
    * 这是**会抛错**的方法（列表为空 / 原生失败），调用方需处理。
    */
-  async setPlaylist(items: NativeQueueItem[], startIndex: number): Promise<void> {
+  async setPlaylist(
+    items: NativeQueueItem[],
+    startIndex: number,
+    autoPlay = true,
+    complete = true,
+    newQueue = false
+  ): Promise<void> {
     if (!native) {
       throw new Error('原生播放器模块 MoeKoePlayer 不可用（需经过原生构建，Expo Go 不支持）');
     }
 
     await ensureNotificationPermission();
 
-    await native.setPlaylist(items, startIndex);
+    await native.setPlaylist(items, startIndex, autoPlay, complete, newQueue);
   },
 
   /** 把已解析出直链的曲目写回播放列表（预解析后调用）。失败只记日志。 */
-  replaceItem(index: number, track: PlayerTrack, url: string): Promise<void> {
-    return guarded('replaceItem', () => native!.replaceItem(index, url, metadataFor(track)));
+  async replaceItem(index: number, track: PlayerTrack, url: string, epoch: number): Promise<boolean> {
+    try { return await native?.replaceItem(index, url, metadataFor(track), epoch) ?? false; }
+    catch (error) { console.warn('[PlayerManager] replaceItem', error); return false; }
+  },
+
+  async claimRetry(state: NativePlayerState): Promise<boolean> {
+    try { return await native?.claimRetry(state.epoch, state.failureId, state.index, state.mediaId!) ?? false; }
+    catch { return false; }
+  },
+
+  finishFailure(state: NativePlayerState, message: string): Promise<void> {
+    return guarded('finishFailure', () => native!.finishFailure(state.epoch, state.failureId, state.index, state.mediaId!, message));
+  },
+
+  async removeItem(index: number, hash: string): Promise<boolean> {
+    try { return await native?.removeItem(index, hash) ?? false; }
+    catch (error) { console.warn('[PlayerManager] removeItem', error); return false; }
+  },
+
+  skip(step: 1 | -1): Promise<void> {
+    return guarded('skip', () => native!.skip(step));
   },
 
   /**
@@ -264,12 +325,12 @@ export const PlayerManager = {
    *
    * 返回 false = 没有原生模块 / 追加失败（调用方应保持队列不变，避免 JS 与原生错位）。
    */
-  async appendItems(items: NativeQueueItem[]): Promise<boolean> {
+  async appendItems(items: NativeQueueItem[], completeAfterAppend = false): Promise<boolean> {
     if (!native || !items.length) {
       return false;
     }
     try {
-      const ok = await native.appendItems(items);
+      const ok = await native.appendItems(items, completeAfterAppend);
       return ok !== false;
     } catch (error) {
       console.warn('[PlayerManager] appendItems 失败:', error);
@@ -286,8 +347,47 @@ export const PlayerManager = {
   setPlaybackMode(mode: 'sequence' | 'shuffle' | 'single'): Promise<void> {
     const nativeMode = toNativePlaybackMode(mode);
     return guarded('setPlaybackMode', () =>
-      native!.setPlaybackMode(nativeMode.repeatMode, nativeMode.shuffleEnabled)
+      native!.setPlaybackMode(nativeMode.repeatMode, nativeMode.shuffleEnabled, mode)
     );
+  },
+
+  /** Atomically apply an identity-based Media3 queue order without rebuilding or seeking. */
+  async reorderItems(mediaIds: string[], currentMediaId: string, epoch: number, mode: 'sequence' | 'shuffle' | 'single'): Promise<boolean> {
+    if (!native || !mediaIds.length || !currentMediaId) return false;
+    try {
+      return await native.reorderItems(mediaIds, currentMediaId, epoch, mode);
+    } catch (error) {
+      console.warn('[PlayerManager] reorderItems 失败:', error);
+      return false;
+    }
+  },
+
+  /**
+   * 路线 A Phase 2：由原生规划并执行「模式切换 + 固定随机 / 恢复原序」。
+   * 返回 order/base/index 供 JS 按 hash 重排队列镜像；失败返回 null（调用方保持原状态）。
+   */
+  async switchMode(mode: 'sequence' | 'shuffle' | 'single'): Promise<SwitchModeResult | null> {
+    if (!native?.switchMode) return null;
+    try {
+      return await native.switchMode(mode);
+    } catch (error) {
+      console.warn('[PlayerManager] switchMode 失败:', error);
+      return null;
+    }
+  },
+
+  /**
+   * 路线 A Phase 3：切到队列中已存在的下标（新鲜直链→seek；否则原生解析→install→seek→按意图播放）。
+   * 返回 null（模块不可用/桥异常）或 { ok:false, reason } 时调用方继续走 JS 兜底链。
+   */
+  async playIndex(index: number, autoPlay: boolean, retry = false): Promise<PlayIndexResult | null> {
+    if (!native?.playIndex) return null;
+    try {
+      return await native.playIndex(index, autoPlay, retry);
+    } catch (error) {
+      console.warn('[PlayerManager] playIndex 失败:', error);
+      return null;
+    }
   },
 
   pause(): Promise<void> {
@@ -314,6 +414,11 @@ export const PlayerManager = {
    */
   setRate(rate: number): Promise<void> {
     return guarded('setRate', () => native!.setRate(rate));
+  },
+
+  async sleepTimer(action: 'duration' | 'track' | 'cancel' | 'refresh', minutes = 0): Promise<boolean> {
+    if (!native?.sleepTimer) return false;
+    try { return await native.sleepTimer(action, minutes); } catch { return false; }
   },
 
   /**
@@ -349,17 +454,29 @@ export const PlayerManager = {
     }
   },
 
-  /** 原生解析直链（后台兜底用）；不可用返回 null。 */
+  /** 原生解析直链；风控返回 { risk: true }；被更新意图取代返回 { aborted: true }；不可用返回 null。 */
   async resolveUrl(
     hash: string,
     albumAudioId: string | null,
-    quality: string
-  ): Promise<{ uri: string; quality: string; extName: string; durationMs: number; fileSize: number } | null> {
+    quality: string,
+    priority = false
+  ): Promise<NativeResolveResult | null> {
     if (!native?.resolveUrl) {
       return null;
     }
     try {
-      return await native.resolveUrl(hash, albumAudioId, quality);
+      return await native.resolveUrl(hash, albumAudioId, quality, priority);
+    } catch {
+      return null;
+    }
+  },
+
+  async fetchLyrics(hash: string, albumAudioId: string | null): Promise<string | null> {
+    if (!native?.fetchLyrics) {
+      return null;
+    }
+    try {
+      return await native.fetchLyrics(hash, albumAudioId);
     } catch {
       return null;
     }

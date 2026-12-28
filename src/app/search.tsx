@@ -204,15 +204,22 @@ export default function SearchScreen() {
       return;
     }
 
+    // 已发出的建议请求不能被后续输入/提交搜索取消（fetch 没有 AbortController），
+    // 用 cancelled 标记丢弃晚到的旧响应：否则旧关键词的建议会盖掉新查询，甚至顶掉结果页。
+    let cancelled = false;
     const timer = setTimeout(() => {
       fetchSuggestions(trimmed)
         .then((items) => {
+          if (cancelled) return;
           startTransition(() => setSuggestions(items));
         })
         .catch(() => {});
     }, 280);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [query, results.keyword]);
 
   async function runSearch(keyword: string, tab: SearchTab) {
@@ -317,7 +324,8 @@ export default function SearchScreen() {
       });
     } catch {
       if (searchId === searchIdRef.current) {
-        setResults((current) => ({ ...current, loadingMore: false, hasMore: false }));
+        // 失败不把 hasMore 置 false：保留可重试状态，再次上滑会重新拉这一页。
+        setResults((current) => ({ ...current, loadingMore: false }));
       }
     }
   }
